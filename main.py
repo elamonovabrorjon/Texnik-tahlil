@@ -300,6 +300,6 @@ def handle_all_messages(message):
     except Exception as e:
         bot.edit_message_text(f"❌ Tahlil jarayonida xatolik yuz berdi: {e}", chat_id, wait_msg.message_id)
 
-    if __name__ == "__main__":
+if __name__ == "__main__":
     print("Bot ishga tushdi...")
     bot.infinity_polling()
