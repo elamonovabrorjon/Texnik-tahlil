@@ -1,0 +1,6 @@
+telebot
+yfinance 
+pandas
+numpy 
+ta
+google-generativeai
