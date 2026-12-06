@@ -11,7 +11,7 @@ from google import genai
 # 1. API KALITLARNI SHU YERGA KIRITING
 # ==========================================
 bot = telebot.TeleBot(os.environ.get('TELEGRAM_BOT_TOKEN'))
-client = genai.Client(api_key=GEMINI_API_KEY)
+client = genai.Client(api_key=os.environ.get('GEMINI_API_KEY'))
 
 # Foydalanuvchi holatini saqlash
 user_states = {}
