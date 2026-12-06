@@ -212,7 +212,7 @@ Javobni Telegram uchun qulay, aniq va lo'nda formatda yoz.
     response = client.models.generate_content(
     model="gemini-3.5-flash-lite",
     contents=prompt
-)    )
+    )
     return response.text
 
 # ==========================================
