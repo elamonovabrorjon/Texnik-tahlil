@@ -258,10 +258,15 @@ Javobni Telegram uchun qulay, aniq va lo'nda formatda yoz.
 # 6. TELEGRAM BOT HANDLERLARI
 # ==========================================
 def main_menu():
+    def main_menu():
     markup = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
     btn1 = types.KeyboardButton("📊 AI tahlil")
     btn2 = types.KeyboardButton("🤖 AI yordam")
-    markup.add(btn1, btn2)
+    btn3 = types.KeyboardButton("📈 Narx signali")
+    btn4 = types.KeyboardButton("💼 Mening portfelim")
+    btn5 = types.KeyboardButton("👥 Investorlar portfeli")
+    markup.add(btn1, btn2, btn3, btn4, btn5)
+    return markup
     return markup
 
 @bot.message_handler(commands=['start'])
