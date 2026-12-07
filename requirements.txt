@@ -11,3 +11,4 @@ beautifulsoup4
 sqlalchemy
 python-dotenv
 openpyxl
+psycopg2-binary
