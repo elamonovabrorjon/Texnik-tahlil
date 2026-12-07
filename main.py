@@ -1,3 +1,5 @@
+from threading import Thread
+from http.server import HTTPServer, BaseHTTPRequestHandler
 import os
 import telebot
 from telebot import types
@@ -300,6 +302,18 @@ def handle_all_messages(message):
     except Exception as e:
         bot.edit_message_text(f"❌ Tahlil jarayonida xatolik yuz berdi: {e}", chat_id, wait_msg.message_id)
 
+class SimpleHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"Bot ishlayapti!")
+
+def run_server():
+    port = int(os.environ.get("PORT", 10000))
+    server = HTTPServer(("0.0.0.0", port), SimpleHandler)
+    server.serve_forever()
+
+Thread(target=run_server, daemon=True).start()
 if __name__ == "__main__":
     print("Bot ishga tushdi...")
     bot.infinity_polling()
