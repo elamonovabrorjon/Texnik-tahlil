@@ -266,7 +266,7 @@ def main_menu():
  btn4 = types.KeyboardButton("💼 Mening portfelim")
  btn5 = types.KeyboardButton("👥 Investorlar portfeli")
  markup.add(btn1, btn2, btn3, btn4, btn5)
-return markup
+ return markup
    
 @bot.message_handler(commands=['start'])
 def send_welcome(message):
