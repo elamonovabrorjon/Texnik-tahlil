@@ -340,6 +340,9 @@ def handle_all_messages(message):
         bot.edit_message_text(f"❌ Tahlil jarayonida xatolik yuz berdi: {e}", chat_id, wait_msg.message_id)
 
 class SimpleHandler(BaseHTTPRequestHandler):
+    def do_HEAD(self): 
+        self.send_response(200) 
+        self.end_headers()
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
@@ -352,17 +355,19 @@ def run_server():
 
 Thread(target=run_server, daemon=True).start()
 @bot.message_handler(commands=['portfolio_report'])
+@bot.message_handler(commands=['portfolio_report'])
 def send_portfolio_report(message):
     try:
-        wait_msg = bot.send_message(message.chat.id, "Hisobot tayyorlanmoqda, iltimos kuting...")
+        wait_msg = bot.send_message(message.chat.id, "Hisobot tayyorlanmoqda...")
         excel_path, analysis_text = generate_portfolio_report()
         
         with open(excel_path, 'rb') as excel_file:
             bot.send_document(message.chat.id, excel_file)
             
         bot.delete_message(message.chat.id, wait_msg.message_id)
-        bot.send_message(message.chat.id, analysis_text, parse_mode="Markdown")
+        bot.send_message(message.chat.id, analysis_text)
     except Exception as e:
+        bot.send_message(message.chat.id, f"Tahlil jarayonida xatolik yuz berdi: {e}")
         bot.send_message(message.chat.id, f"Xatolik yuz berdi: {e}")
 if __name__ == "__main__":
     print("Bot ishga tushdi...")
