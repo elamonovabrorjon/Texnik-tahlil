@@ -8,19 +8,56 @@ import pandas as pd
 import numpy as np
 import ta
 from google import genai
-
+import requests
+import openpyxl 
+import matplotlib.pyplot as plt
 # ==========================================
 # 1. API KALITLARNI SHU YERGA KIRITING
 # ==========================================
 bot = telebot.TeleBot(os.environ.get('TELEGRAM_BOT_TOKEN'))
 client = genai.Client(api_key=os.environ.get('GEMINI_API_KEY'))
 
+import psycopg2
+
+
+def get_db_connection():
+    return psycopg2.connect(
+        host=os.environ.get("DB_HOST"),
+        database=os.environ.get("DB_NAME"),
+        user=os.environ.get("DB_USER"),
+        password=os.environ.get("DB_PASSWORD")
+    )
 # Foydalanuvchi holatini saqlash
 user_states = {}
-
+def fetch_and_store_13f(cik_list):
+    api_key = os.environ.get("FMP_API_KEY")
+    conn = get_db_connection()
+    cur = conn.cursor()
+    for cik in cik_list:
+        url = f"https://financialmodelingprep.com/api/v3/form-thirteen/{cik}?apikey={api_key}"
+        response = requests.get(url)
+        if response.status_code == 200:
+            data = response.json()
+            for record in data:
+                shares = record.get("shares")
+                value = record.get("value")
+                ticker = record.get("ticker")
+                
+                if ticker and shares is not None:
+                    clean_ticker = ticker.strip().upper()
+                    cur.execute(
+                        """INSERT INTO portfolio (cik, ticker, shares, value)
+                           VALUES (%s, %s, %s, %s)
+                           ON CONFLICT (cik, ticker) DO UPDATE SET shares = EXCLUDED.shares, value = EXCLUDED.value""",
+                        (cik, clean_ticker, shares, value)
+                    )
+    conn.commit()
+    cur.close()
+    conn.close()
 # ==========================================
 # 2. TIKERNI AVTOMATIK ANIQLASH VA MA'LUMOT OLISH
 # ==========================================
+
 def resolve_ticker_and_fetch(raw_ticker: str):
     t = raw_ticker.strip().upper().replace("/", "").replace("-", "")
     
