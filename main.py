@@ -242,7 +242,7 @@ def ask_ticker(message):
     bot.send_message(
         message.chat.id,
         "Tahlil qilish uchun istalgan tiker yozing (masalan: `AAPL`, `NVDA`, `BTC`, `EURUSD`, `XAUUSD`):",
-        parse_mode="Markdown"
+        parse_mode= None
     )
 
 @bot.message_handler(func=lambda msg: msg.text == "🤖 AI yordam")
