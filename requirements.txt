@@ -4,3 +4,10 @@ pandas
 numpy 
 ta
 google-genai
+matplotlib
+seaborn
+requests
+beautifulsoup4
+sqlalchemy
+python-dotenv
+openpyxl
