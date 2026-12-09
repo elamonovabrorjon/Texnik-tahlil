@@ -14,3 +14,4 @@ openpyxl
 psycopg2-binary
 scipy
 aiohttp
+google-generativeai
