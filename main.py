@@ -263,5 +263,22 @@ def process_ticker(message):
         bot.edit_message_text(f"⚠️ {ticker} tahlilida xatolik yuz berdi: {str(e)}", chat_id, wait_msg.message_id)
 
 if __name__ == "__main__":
+    import os
+    import threading
+    from http.server import HTTPServer, BaseHTTPRequestHandler
+
+    class SimpleHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"Bot ishlayapti!")
+
+    def run_server():
+        port = int(os.environ.get("PORT", 10000))
+        server = HTTPServer(("0.0.0.0", port), SimpleHandler)
+        server.serve_forever()
+
+    threading.Thread(target=run_server, daemon=True).start()
     logging.info("Bot ishga tushmoqda...")
-    bot.infinity_polling(timeout=60, long_polling_timeout=60)
+    bot.infinity_polling(timeout=60, long_polling_timeout=60)    
+    
