@@ -4,8 +4,8 @@ import requests
 import pandas as pd
 import numpy as np
 import yfinance as yf
-import telebot
-from telebot import types
+from telegram import Update, ReplyKeyboardMarkup, KeyboardButton
+from telegram.ext import ApplicationBuilder, ContextTypes, CommandHandler, MessageHandler, filters
 import google.generativeai as genai
 
 # Logging sozlamalari
@@ -22,9 +22,6 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 if not BOT_TOKEN:
     raise ValueError("XATOLIK: Render muhitida BOT_TOKEN topilmadi yoki bo'sh!")
 
-# Bot va Gemini AI ni ishga tushirish
-bot = telebot.TeleBot(BOT_TOKEN)
-
 if GEMINI_API_KEY:
     genai.configure(api_key=GEMINI_API_KEY)
     ai_model = genai.GenerativeModel("gemini-2.5-flash")
@@ -34,16 +31,16 @@ else:
 
 # Foydalanuvchi holatini saqlash
 user_states = {}
+user_data = {}
 
-# Asosiy menyu tugmalari
+# Asosiy menyu tugmalari (Async bot uchun)
 def get_main_menu():
-    markup = types.ReplyKeyboardMarkup(resize_keyboard=True, row_width=2)
-    btn1 = types.KeyboardButton("📊 To'liq AI & Fundamental Tahlil")
-    btn2 = types.KeyboardButton("📈 Texnik & Smart Money (D1)")
-    btn3 = types.KeyboardButton("🎯 Risk Menejment (TP / SL)")
-    btn4 = types.KeyboardButton("ℹ️ Yordam")
-    markup.add(btn1, btn2, btn3, btn4)
-    return markup
+    keyboard = [
+        [KeyboardButton("📊 To'liq AI & Fundamental Tahlil"), KeyboardButton("📈 Texnik & Smart Money (D1)")],
+        [KeyboardButton("🎯 Risk Menejment (TP / SL)"), KeyboardButton("⚡ Cheddar Flow & Oqimlar")],
+        [KeyboardButton("ℹ️ Yordam")]
+    ]
+    return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
 
 # FMP API dan ma'lumot olish funksiyasi
 def get_fmp_data(ticker):
@@ -52,12 +49,15 @@ def get_fmp_data(ticker):
     try:
         profile_url = f"https://financialmodelingprep.com/api/v3/profile/{ticker}?apikey={FMP_API_KEY}"
         ratios_url = f"https://financialmodelingprep.com/api/v3/ratios-ttm/{ticker}?apikey={FMP_API_KEY}"
+        quote_url = f"https://financialmodelingprep.com/api/v3/quote/{ticker}?apikey={FMP_API_KEY}"
         
         prof_res = requests.get(profile_url, timeout=10).json()
         rat_res = requests.get(ratios_url, timeout=10).json()
+        quote_res = requests.get(quote_url, timeout=10).json()
         
         profile = prof_res[0] if isinstance(prof_res, list) and prof_res else {}
         ratios = rat_res[0] if isinstance(rat_res, list) and rat_res else {}
+        quote = quote_res[0] if isinstance(quote_res, list) and quote_res else {}
         
         return {
             "companyName": profile.get("companyName", ticker),
@@ -68,7 +68,10 @@ def get_fmp_data(ticker):
             "roe": ratios.get("returnOnEquityTTM", "N/A"),
             "roa": ratios.get("returnOnAssetsTTM", "N/A"),
             "debtToEquity": ratios.get("debtEquityRatioTTM", "N/A"),
-            "dividendYield": ratios.get("dividendYielPercentageTTM", "N/A")
+            "dividendYield": ratios.get("dividendYielPercentageTTM", "N/A"),
+            "volume": quote.get("volume", 0),
+            "avgVolume": quote.get("avgVolume", 0),
+            "earningsAnnouncement": profile.get("earningsAnnouncement", "N/A")
         }
     except Exception as e:
         logging.error(f"FMP API xatoligi ({ticker}): {e}")
@@ -111,6 +114,18 @@ def calculate_technical_smc(df):
     else:
         trend = "Konsolidatsiya / Yonlama harakat"
         
+    # Fibonacci Darajalari (Oxirgi 6 oylik High/Low asosida)
+    sess_high = high.max()
+    sess_low = low.min()
+    fib_levels = {
+        "0.0% (High)": round(sess_high, 2),
+        "23.6%": round(sess_high - (sess_high - sess_low) * 0.236, 2),
+        "38.2%": round(sess_high - (sess_high - sess_low) * 0.382, 2),
+        "50.0%": round(sess_high - (sess_high - sess_low) * 0.5, 2),
+        "61.8%": round(sess_high - (sess_high - sess_low) * 0.618, 2),
+        "100.0% (Low)": round(sess_low, 2)
+    }
+        
     return {
         "price": round(current_price, 2),
         "ema20": round(ema20, 2),
@@ -119,166 +134,191 @@ def calculate_technical_smc(df):
         "atr": round(atr, 2),
         "swing_high": round(swing_high, 2),
         "swing_low": round(swing_low, 2),
-        "trend": trend
+        "trend": trend,
+        "fib_levels": fib_levels
     }
 
-@bot.message_handler(commands=['start'])
-def send_welcome(message):
-    user_states[message.chat.id] = "FULL_ANALYSIS"
-    bot.send_message(
-        message.chat.id,
-        "Assalomu alaykum! Sun'iy intellekt asosidagi aksiyalar tahlil tizimi ishga tushdi.\n\n"
-        "Kerakli bo'limni tanlang yoki to'g'ridan-to'g'ri aksiya tickerini yuboring (masalan: AAPL, NVDA, KO, JNJ):",
+# Bot buyruqlari handlerlari
+async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    user_states[chat_id] = "MAIN_MENU"
+    await update.message.reply_text(
+        "Assalomu alaykum! Professional savdo va tahlil tizimi ishga tushdi.\n\n"
+        "Quyidagi menyudan kerakli bo'limni tanlang:",
         reply_markup=get_main_menu()
     )
 
-@bot.message_handler(func=lambda message: message.text in [
-    "📊 To'liq AI & Fundamental Tahlil",
-    "📈 Texnik & Smart Money (D1)",
-    "🎯 Risk Menejment (TP / SL)",
-    "ℹ️ Yordam"
-])
-def handle_menu(message):
-    chat_id = message.chat.id
-    if message.text == "📊 To'liq AI & Fundamental Tahlil":
-        user_states[chat_id] = "FULL_ANALYSIS"
-        bot.send_message(chat_id, "Fundamental + AI tahlil uchun aksiya tickerini yuboring (masalan: ABT):")
-    elif message.text == "📈 Texnik & Smart Money (D1)":
-        user_states[chat_id] = "TECH_ANALYSIS"
-        bot.send_message(chat_id, "D1 texnik va Smart Money tahlili uchun ticker yuboring (masalan: AVGO):")
-    elif message.text == "🎯 Risk Menejment (TP / SL)":
-        user_states[chat_id] = "RISK_ANALYSIS"
-        bot.send_message(chat_id, "TP1, TP2 va Stop Loss hisoblash uchun ticker yuboring (masalan: HD):")
-    elif message.text == "ℹ️ Yordam":
-        bot.send_message(
-            chat_id,
-            "Qo'llanma:\n"
-            "1. Bo'limlardan birini tanlang.\n"
-            "2. AQSH fond bozoridagi istalgan kompaniya tickerini yozing (masalan: ZTS, MO, CL).\n"
-            "3. Tizim yfinance va FMP bazalaridan jonli ma'lumotlarni olib, Gemini AI yordamida tahlil qilib beradi."
-        )
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    text = update.message.text.strip()
+    state = user_states.get(chat_id, "MAIN_MENU")
 
-@bot.message_handler(func=lambda message: True)
-def process_ticker(message):
-    chat_id = message.chat.id
-    ticker = message.text.strip().upper()
-    
-    # Agar buyruq bo'lsa e'tiborsiz qoldirish
-    if ticker.startswith("/"):
+    if text == "📊 To'liq AI & Fundamental Tahlil":
+        user_states[chat_id] = "WAITING_TICKER_FULL"
+        await update.message.reply_text("To'liq tahlil uchun aksiya tickerini yuboring (masalan: NVDA, AAPL):")
+        return
+    elif text == "📈 Texnik & Smart Money (D1)":
+        user_states[chat_id] = "WAITING_TICKER_TECH"
+        await update.message.reply_text("Texnik & SMC tahlili uchun tiker yuboring:")
+        return
+    elif text == "🎯 Risk Menejment (TP / SL)":
+        user_states[chat_id] = "WAITING_RISK_PARAMS"
+        await update.message.reply_text(
+            "Risk hisoboti uchun ma'lumotlarni quyidagi formatda kiriting:\n"
+            "`Tiker Kapital Tavakkal%`\nMasalan: `NVDA 10000 2` (10,000$ balans, 2% risk)"
+        )
+        return
+    elif text == "⚡ Cheddar Flow & Oqimlar":
+        user_states[chat_id] = "WAITING_TICKER_FLOW"
+        await update.message.reply_text("Oqimlar va institutsional faollikni kuzatish uchun tiker yuboring:")
+        return
+    elif text == "ℹ️ Yordam":
+        await update.message.reply_text(
+            "Tizim bo'yicha qo'llanma:\n"
+            "• Har bir modul FMP va yfinance ma'lumotlariga tayanadi.\n"
+            "• Risk menejmenti Stop Loss va Take Profit darajalarini ATR ko'rsatkichi asosida aniqlaydi.\n"
+            "• AI tahlili fundamental ko'rsatkichlar va texnik holatni umumlashtiradi."
+        )
         return
 
-    mode = user_states.get(chat_id, "FULL_ANALYSIS")
-    wait_msg = bot.send_message(chat_id, f"⏳ {ticker} bo'yicha ma'lumotlar yuklanmoqda...")
+    # Ticker yoki parametrlar kutish holatlari
+    await process_data_input(update, context, text, state)
+
+async def process_data_input(update: Update, context: ContextTypes.DEFAULT_TYPE, text: ModuleParameter, state: str):
+    chat_id = update.effective_chat.id
+    
+    if state == "WAITING_RISK_PARAMS":
+        parts = text.split()
+        if len(parts) < 3:
+            await update.message.reply_text("Noto'g'ri format! Masalan: `NVDA 10000 2` deb yozing.")
+            return
+        ticker = parts[0].upper()
+        try:
+            capital = float(parts[1])
+            risk_pct = float(parts[2])
+        except ValueError:
+            await update.message.reply_text("Kapital va risk foizi raqam bo'lishi shart.")
+            return
+        
+        status_msg = await update.message.reply_text(f"⏳ {ticker} uchun risk hisoblanmoqda...")
+        try:
+            stock = yf.Ticker(ticker)
+            df = stock.history(period="3mo", interval="1d")
+            if df.empty:
+                await context.bot.edit_message_text("Ma'lumot topilmadi.", chat_id, status_msg.message_id)
+                return
+            tech = calculate_technical_smc(df)
+            
+            entry = tech["price"]
+            risk_amount = capital * (risk_pct / 100.0)
+            sl_price = round(entry - (1.5 * tech["atr"]), 2)
+            tp1_price = round(entry + (3.0 * tech["atr"]), 2)
+            tp2_price = round(entry + (5.0 * tech["atr"]), 2)
+            
+            position_size_shares = int(risk_amount // (1.5 * tech["atr"])) if tech["atr"] > 0 else 0
+            
+            result = (
+                f"🎯 **{ticker} — Risk & Pozitsiya Menejmenti**\n\n"
+                f"💰 Hisob balanti: `${capital:,.2f}` | Xavf: `{risk_pct}%` (`${risk_amount:,.2f}`)\n"
+                f"🟢 Kirish narxi: `${entry}`\n"
+                f"🛑 Stop Loss (SL): `${sl_price}`\n"
+                f"🎯 Take Profit 1 (TP1): `${tp1_price}`\n"
+                f"🚀 Take Profit 2 (TP2): `${tp2_price}`\n\n"
+                f"📊 Tavsiya etilgan hajm: *{position_size_shares} dona aktsiya*\n"
+                f"📏 ATR (Volatillik): `${tech['atr']}`"
+            )
+            await context.bot.edit_message_text(result, chat_id, status_msg.message_id, parse_mode='Markdown')
+        except Exception as e:
+            await context.bot.edit_message_text(f"Xatolik: {e}", chat_id, status_msg.message_id)
+        user_states[chat_id] = "MAIN_MENU"
+        return
+
+    # Ticker asosidagi tahlillar
+    ticker = text.split()[0].upper()
+    status_msg = await update.message.reply_text(f"⏳ {ticker} tahlili boshlandi...")
 
     try:
         stock = yf.Ticker(ticker)
         df = stock.history(period="6mo", interval="1d")
-        
         if df.empty:
-            bot.edit_message_text(f"❌ '{ticker}' bo'yicha ma'lumot topilmadi. Ticker to'g'riligini tekshiring.", chat_id, wait_msg.message_id)
+            await context.bot.edit_message_text(f"❌ '{ticker}' topilmadi.", chat_id, status_msg.message_id)
             return
 
         tech = calculate_technical_smc(df)
         fmp = get_fmp_data(ticker)
         info = stock.info
 
-        # Ma'lumotlarni birlashtirish (FMP ustuvor, yo'q bo'lsa yfinance)
         company_name = fmp.get("companyName") or info.get("shortName", ticker)
-        sector = fmp.get("sector") if fmp.get("sector") != "Noma'lum" else info.get("sector", "Noma'lum")
-        pe = fmp.get("pe") if fmp.get("pe") != "N/A" else info.get("trailingPE", "N/A")
-        roe = fmp.get("roe") if fmp.get("roe") != "N/A" else info.get("returnOnEquity", "N/A")
-        roa = fmp.get("roa") if fmp.get("roa") != "N/A" else info.get("returnOnAssets", "N/A")
-        d_to_e = fmp.get("debtToEquity") if fmp.get("debtToEquity") != "N/A" else info.get("debtToEquity", "N/A")
+        sector = fmp.get("sector") or info.get("sector", "Noma'lum")
+        pe = fmp.get("pe") or info.get("tailingPE", "N/A")
+        roe = fmp.get("roe") or info.get("returnOnEquity", "N/A")
+        roa = fmp.get("roa") or info.get("returnOnAssets", "N/A")
+        d_to_e = fmp.get("debtToEquity") or info.get("debtToEquity", "N/A")
+        vol = fmp.get("volume") or info.get("volume", 0)
+        avg_vol = fmp.get("avgVolume") or info.get("averageVolume", 0)
 
-        # Formatlash
-        pe_str = f"{round(float(pe), 2)}" if isinstance(pe, (int, float)) else str(pe)
-        roe_str = f"{round(float(roe)*100, 2)}%" if isinstance(roe, (int, float)) and float(roe) < 5 else str(roe)
-        roa_str = f"{round(float(roa)*100, 2)}%" if isinstance(roa, (int, float)) and float(roa) < 5 else str(roa)
-        de_str = f"{round(float(d_to_e), 2)}" if isinstance(d_to_e, (int, float)) else str(d_to_e)
-
-        # Risk menejment hisob-kitoblari (ATR asosida)
-        entry = tech["price"]
-        sl = round(entry - (1.5 * tech["atr"]), 2)
-        tp1 = round(entry + (2.0 * tech["atr"]), 2)
-        tp2 = round(entry + (3.5 * tech["atr"]), 2)
-
-        if mode == "TECH_ANALYSIS":
-            result_text = (
-                f"📈 **{company_name} ({ticker}) — Texnik & SMC (D1)**\n\n"
+        if state == "WAITING_TICKER_TECH":
+            fib_str = "\n".join([f"• {k}: ${v}" for k, v in tech['fib_levels'].items()])
+            result = (
+                f"📈 **{company_name} ({ticker}) — Texnik & Smart Money (D1)**\n\n"
                 f"💰 Joriy narx: **${tech['price']}**\n"
                 f"📊 Struktura: **{tech['trend']}**\n"
-                f"📉 EMA 20: ${tech['ema20']} | EMA 50: ${tech['ema50']}\n"
-                f"⚡ RSI (14): **{tech['rsi']}**\n"
-                f"💧 Likvidlik (20 kunlik): High ${tech['swing_high']} / Low ${tech['swing_low']}\n"
+                f"📉 EMA 20: `${tech['ema20']}` | EMA 50: `${tech['ema50']}`\n"
+                f"⚡ RSI (14): `{tech['rsi']}`\n"
+                f"💧 Likvidlik zonalari: High `${tech['swing_high']}` / Low `${tech['swing_low']}`\n\n"
+                f"Fibonacci Darajalari:\n{fib_str}"
             )
-            bot.edit_message_text(result_text, chat_id, wait_msg.message_id, parse_mode="Markdown")
+            await context.bot.edit_message_text(result, chat_id, status_msg.message_id, parse_mode='Markdown')
 
-        elif mode == "RISK_ANALYSIS":
-            result_text = (
-                f"🎯 **{company_name} ({ticker}) — Risk Menejment (D1 ATR)**\n\n"
-                f"🔹 Kirish (Joriy narx): **${entry}**\n"
-                f"🛑 Stop Loss (SL): **${sl}** (Xavf: -${round(entry - sl, 2)})\n"
-                f"✅ Take Profit 1 (TP1): **${tp1}** (Foyda: +${round(tp1 - entry, 2)})\n"
-                f"🚀 Take Profit 2 (TP2): **${tp2}** (Foyda: +${round(tp2 - entry, 2)})\n"
-                f"📏 Kunlik o'rtacha tebranish (ATR): ${tech['atr']}"
+        elif state == "WAITING_TICKER_FLOW":
+            flow_analysis = "Yuqori" if vol > avg_vol and avg_vol > 0 else "Oddiy"
+            result = (
+                f"⚡ **{company_name} ({ticker}) — Cheddar Flow & Institutsional Oqimlar**\n\n"
+                f"📊 Bugungi hajm (Volume): `{vol:,}`\n"
+                f"📈 O'rtacha hajm (Avg Vol): `{avg_vol:,}`\n"
+                f"🌊 Oqim intensivligi: *{flow_analysis}*\n"
+                f"📌 Izoh: O'rtacha hajmdan yuqori bo'lishi yirik o'yinchilarning faolligini ko'rsatadi."
             )
-            bot.edit_message_text(result_text, chat_id, wait_msg.message_id, parse_mode="Markdown")
+            await context.bot.edit_message_text(result, chat_id, status_msg.message_id, parse_mode='Markdown')
 
-        else:
-            # To'liq Fundamental + Texnik + AI Xulosa
-            ai_summary = ""
+        else: # FULL_ANALYSIS
+            ai_summary = "AI tahlili vaqtincha mavjud emas."
             if ai_model:
                 prompt = (
                     f"Sen professional fond bozori tahlilchisisisan. {company_name} ({ticker}) aksiyasi bo'yicha "
-                    f"o'zbek tilida qisqa, lo'nda va aniq xulosa ber (maksimum 5-6 gap).\n"
-                    f"Ma'lumotlar: Narx=${entry}, Sektor={sector}, P/E={pe_str}, ROE={roe_str}, ROA={roa_str}, "
-                    f"Debt/Equity={de_str}, RSI={tech['rsi']}, Trend={tech['trend']}. "
-                    f"Kompaniyaning moliyaviy holati va joriy texnik vaziyatini bahola."
+                    f"o'zbek tilida qisqa va aniq xulosa ber.\n"
+                    f"Ma'lumotlar: Narx=${tech['price']}, Sektor={sector}, P/E={pe}, ROE={roe}, "
+                    f"Volumening o'rtachaga nisbati={vol}/{avg_vol}, RSI={tech['rsi']}, Trend={tech['trend']}."
                 )
                 try:
-                    ai_response = ai_model.generate_content(prompt)
-                    ai_summary = f"\n🤖 **AI Xulosasi:**\n{ai_response.text.strip()}"
-                except Exception as ai_err:
-                    logging.error(f"Gemini xatosi: {ai_err}")
-                    ai_summary = "\n🤖 **AI Xulosasi:** Vaqtincha mavjud emas."
+                    response = ai_model.generate_content(prompt)
+                    ai_summary = response.text.strip()
+                except Exception as e:
+                    logging.error(f"AI xatosi: {e}")
 
-            result_text = (
-                f"📊 **{company_name} ({ticker})**\n"
-                f"🏢 Sektor: {sector}\n"
-                f"💰 Narx: **${entry}**\n\n"
-                f"📑 **Fundamental ko'rsatkichlar (FMP & YF):**\n"
-                f"• P/E: {pe_str}\n"
-                f"• ROE: {roe_str} | ROA: {roa_str}\n"
-                f"• Debt/Equity: {de_str}\n\n"
-                f"📈 **Texnik holat (D1):**\n"
-                f"• Trend: {tech['trend']}\n"
-                f"• RSI (14): {tech['rsi']} | ATR: ${tech['atr']}\n"
-                f"• TP1: ${tp1} | TP2: ${tp2} | SL: ${sl}\n"
-                f"{ai_summary}"
+            result = (
+                f"📊 **{company_name} ({ticker}) — To'liq Tahlil**\n\n"
+                f"🏢 Sektor: {sector} | Narx: **${tech['price']}**\n\n"
+                f"📑 **Fundamentallar:** P/E: `{pe}` | ROE: `{roe}` | D/E: `{d_to_e}`\n"
+                f"📈 **Texnik holat:** Trend: `{tech['trend']}` | RSI: `{tech['rsi']}`\n"
+                f"🤖 **Gemini AI Xulosasi:**\n{ai_summary}"
             )
-            bot.edit_message_text(result_text, chat_id, wait_msg.message_id, parse_mode="Markdown")
+            await context.bot.edit_message_text(result, chat_id, status_msg.message_id, parse_mode='Markdown')
 
     except Exception as e:
-        logging.error(f"Umumiy xatolik ({ticker}): {e}")
-        bot.edit_message_text(f"⚠️ {ticker} tahlilida xatolik yuz berdi: {str(e)}", chat_id, wait_msg.message_id)
+        await context.bot.edit_message_text(f"Xatolik: {e}", chat_id, status_msg.message_id)
+    
+    user_states[chat_id] = "MAIN_MENU"
 
 if __name__ == "__main__":
-    import os
-    import threading
-    from http.server import HTTPServer, BaseHTTPRequestHandler
-
-    class SimpleHandler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write(b"Bot ishlayapti!")
-
-    def run_server():
-        port = int(os.environ.get("PORT", 10000))
-        server = HTTPServer(("0.0.0.0", port), SimpleHandler)
-        server.serve_forever()
-
-    threading.Thread(target=run_server, daemon=True).start()
-    logging.info("Bot ishga tushmoqda...")
-    bot.infinity_polling(timeout=60, long_polling_timeout=60)    
+    if not BOT_TOKEN:
+        logging.error("BOT_TOKEN aniqlanmadi!")
+        exit(1)
+        
+    application = ApplicationBuilder().token(BOT_TOKEN).build()
     
+    application.add_handler(CommandHandler("start", start_command))
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    
+    logging.info("Bot ishga tushirilmoqda...")
+    application.run_polling()
