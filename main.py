@@ -115,7 +115,7 @@ def start(message: types.Message):
 
 @bot.message_handler(func=lambda m: m.text in ["O‘zbekcha (Lotin)", "Ўзбекча (Кирилл)", "Русский"])
 def set_lang(message: types.Message):
-    lang_map = {"O‘zbekcha (Lotin)": 'UZ_LAT', "Ўзбекча (Кирилл)": 'CYR', "Русский": 'RU'}
+    lang_map = {"O‘zbekcha (Lotin)": 'UZ_LAT', "Ўзбекча (Кирилл)": 'UZ_CYR', "Русский": 'RU'}
     lang = lang_map.get(message.text, 'UZ_LAT')
     USER_LANGUAGES[message.chat.id] = lang
     is_admin = (message.chat.id == ADMIN_ID)
