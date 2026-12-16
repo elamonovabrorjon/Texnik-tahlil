@@ -221,7 +221,7 @@ def process_vip_conversation(message: types.Message):
     )
     try:
         response = client.models.generate_content(
-            model='gemini-2.8-flash',
+            model='gemini-2.5-flash',
             contents=user_text,
             config=genai_types.GenerateContentConfig(system_instruction=system_instruction)
         )
