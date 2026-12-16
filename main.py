@@ -243,7 +243,7 @@ def process_vip_image_analysis(message: types.Message):
     )
     try:
         response = client.models.generate_content(
-            model='gemini-2.8-flash',
+            model='gemini-2.5-flash',
             contents=[genai_types.Part.from_bytes(data=downloaded_file, mime_type='image/jpeg'), prompt]
         )
         bot.reply_to(message, f"📊 *VIP Ustoz Tahlili*:\n\n{response.text}", parse_mode='Markdown')
@@ -261,7 +261,7 @@ def process_image_analysis(message: types.Message, is_admin: bool):
     
     try:
         response = client.models.generate_content(
-            model='gemini-2.8-flash',
+            model='gemini-2.5-flash',
             contents=[genai_types.Part.from_bytes(data=downloaded_file, mime_type='image/jpeg'), prompt]
         )
         analysis_result = response.text
