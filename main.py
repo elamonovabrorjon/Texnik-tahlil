@@ -24,7 +24,7 @@ bot = TeleBot(TOKEN)
 client = genai.Client(api_key=GEMINI_API_KEY)
 
 # Model nomi (agar akkauntingizda boshqa model faol bo'lsa, shu yerdan o'zgartiring)
-MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
 
 # Xotira va foydalanuvchi holatlari
 STATIC_CACHE = {}
