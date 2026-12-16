@@ -1,9 +1,9 @@
-pyTelegramBotAPI
+python-telegram-bot
 yfinance
 pandas
 numpy
 ta
-google-genai
+google-generativeai
 matplotlib
 requests
 sqlalchemy
