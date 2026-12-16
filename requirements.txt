@@ -1,14 +1,7 @@
-python-telegram-bot
+pyTelegramBotAPI
+flask
 yfinance
 pandas
 numpy
-ta
-google-generativeai
-matplotlib
-requests
-sqlalchemy
-python-dotenv
-openpyxl
-psycopg2-binary
-aiohttp
+google-genai
 schedule
