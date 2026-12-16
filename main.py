@@ -280,7 +280,11 @@ def send_morning_digest():
     prompt = ("Siz professional bozor tahlilchisiz. Bugungi kun uchun makroiqtisodiy yangiliklar, "
               "sektorlar holati, VIX va Greed Index tahlili hamda xavf-xatar ogohlantirishini yozing.")
     try:
-        response = client.models.generate_content(rem_content = client.models.generate_content(model='gemini-2.8-flash', contents=prompt)
+        response = client.models.generate_content(
+    model='gemini-2.5-flash',
+    contents=prompt
+)
+
         digest_text = response.text
         if CHANNEL_ID != "@your_channel":
             bot.send_message(CHANNEL_ID, f"🌅 **Ertalabki Bozor Dayjesti**\n\n{digest_text}", parse_mode='Markdown')
