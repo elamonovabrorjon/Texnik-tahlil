@@ -1,25 +1,21 @@
 import os
-import io
-import schedule
 import time
 import threading
 import logging
 from flask import Flask
 from typing import Final
-import pandas as pd
-import numpy as np
+import schedule
 import yfinance as yf
 from telebot import TeleBot, types
 from google import genai
 from google.genai import types as genai_types
 
-# Logging sozlamasi
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
 TOKEN: Final = os.getenv("BOT_TOKEN", "")
 GEMINI_API_KEY: Final = os.getenv("GEMINI_API_KEY", "")
-CHANNEL_ID = os.getenv("-1003705704983", "@your_channel")
-ADMIN_ID = int(os.getenv("ADMIN_ID", "745170275"))  # O'z Telegram ID raqamingizni kiriting
+CHANNEL_ID = os.getenv("CHANNEL_ID", "-1003705704983")
+ADMIN_ID = int(os.getenv("ADMIN_ID", "745170275"))
 
 if not TOKEN or not GEMINI_API_KEY:
     logging.error("BOT_TOKEN yoki GEMINI_API_KEY topilmadi!")
@@ -27,68 +23,142 @@ if not TOKEN or not GEMINI_API_KEY:
 bot = TeleBot(TOKEN)
 client = genai.Client(api_key=GEMINI_API_KEY)
 
-# Kesh xotiralar
-STATIC_CACHE = {}
-USER_LANGUAGES = {} # chat_id -> 'UZ_LAT' | 'UZ_CYR' | 'RU'
-WEEKLY_SIGNALS = {} # Dushanbadan boshlab arxiv
-VIP_STATUS = {}     # chat_id -> bool
+# Model nomi (agar akkauntingizda boshqa model faol bo'lsa, shu yerdan o'zgartiring)
+MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 
-# Lug'at va Qo'llanma matnlari
+# Xotira va foydalanuvchi holatlari
+STATIC_CACHE = {}
+USER_LANGUAGES = {}   # chat_id -> 'UZ_LAT' | 'UZ_CYR' | 'RU'
+USER_STATES = {}      # chat_id -> 'DEEP_ANALYSIS' | 'DICT' | 'RISK' | 'BACKTEST' | 'AI_HELP' | None
+WEEKLY_SIGNALS = {}   # 'YYYY-MM-DD' -> list[str]
+VIP_STATUS = {}       # chat_id -> bool
+
 GUIDES = {
     'UZ_LAT': {
-        'welcome': "Xush kelibsiz! Marhamat, tilni tanlang:",
-        'guide': "BOT YO‘RIQNOMASI:\n1. Chuqur Tahlil - tanlangan aksiya bo‘yicha fundamental va texnik tahlil.\n2. AI Signal - strategiya asosida avtomatik signallar.\n3. Grafik Skaner - yuborilgan rasmni tahlil qilish.\n4. Moliyaviy Lug‘at - ko‘rsatkichlar tushuntirishi.\n5. Risk Menejment - xavfsiz lot hisoblagich.\n6. Backtest - strategiyani sinash.\n7. AI Yordam - savollarga javob.\n8. Bot Yo‘riqnomasi - ushbu qo‘llanma.",
-        'dict_prompt': "Moliyaviy lug‘at rejimi. Iltimos, tushuntirish kerak bo‘lgan ko‘rsatkich nomini yozing (masalan: P/E, EPS). Aksiya nomini yozmang!",
-        'risk_prompt': "Risk menejment. Iltimos, umumiy balansingizni va tavakkal qilmoqchi bo‘lgan foizni kiriting (masalan: 100 2).",
-        'ai_help': "AI Yordamchiga xush kelibsiz! Portfelingiz yoki moliyaviy savollaringizni yozing."
+        'welcome': "Xush kelibsiz! Kerakli bo‘limni tanlang:",
+        'guide': (
+            "BOT YO‘RIQNOMASI:\n"
+            "1. Chuqur Tahlil - aksiya nomini yozing (masalan: NVDA, AAPL).\n"
+            "2. AI Signal - bugungi grafik tahlillar arxivi.\n"
+            "3. Grafik Skaner - grafik skrinshotini rasm qilib yuboring.\n"
+            "4. Moliyaviy Lug‘at - atama yozing (masalan: P/E, RSI, ROE).\n"
+            "5. Risk Menejment - 'TICKER BALANS FOIZ' yozing (masalan: NVDA 1000 2).\n"
+            "6. Backtest - shart va muddat yozing (masalan: NVDA RSI 30 dan yuqoriga buzish, oxirgi 1 yil).\n"
+            "7. AI Yordam - erkin savol bering."
+        ),
+        'deep_prompt': "🔎 Chuqur Tahlil: Tahlil qilmoqchi bo‘lgan aksiya tickerini yozing (masalan: NVDA, AAPL, TSLA).",
+        'dict_prompt': "📖 Moliyaviy lug‘at: Tushuntirish kerak bo‘lgan ko‘rsatkich nomini yozing (masalan: P/E, EPS, RSI).",
+        'risk_prompt': "🛡️ Risk menejment: 'TICKER BALANS FOIZ' ko‘rinishida yozing (masalan: NVDA 100 2).",
+        'backtest_prompt': (
+            "🧪 Backtest so‘rovi:\n"
+            "Aniq strukturada yozing: [Aksiya] + [Shart/Indikator] + [Vaqt oralig‘i]\n"
+            "Masalan: NVDA aksiyasi RSI 30 zonasini yuqoriga buzgan holatlari, oxirgi 1 yil."
+        ),
+        'ai_help': "🤖 AI Yordamchi: Portfel, bozor yoki savolingizni yozing."
     },
     'UZ_CYR': {
-        'welcome': "Хush келибсиз! Марҳамат, тилни танlang:",
-        'guide': "БОТ ЙЎРИҚНОМАСИ:\n1. Чуқур Таҳлил - танланган акция бўйича фундаментал ва техник таҳлил.\n2. AI Signal - стратегия асосида автоматик сигналlar.\n3. График Сканер - юборилган расмни таҳлил қилиш.\n4. Молиявий Луғат - кўрсаткичлар тушунтириши.\n5. Риск Менежмент - хавфсиз лот ҳисоблагич.\n6. Backtest - стратегияни синаш.\n7. AI Ёрдам - саволларга жавоб.\n8. Бот ЙўриҚномаси - ушбу қўлланма.",
-        'dict_prompt': "Молиявий луғат режими. Илтимос, тушунтириш керак бўлган кўрсаткич номини ёзинг (масалан: P/E, EPS). Акция номини ёзманг!",
-        'risk_prompt': "Риск менеджмент. Илтимос, умумий балансингизни ва таваккал қилмоқчи бўлган фоизни киритинг (масалан: 100 2).",
-        'ai_help': "AI Ёрдамчига хуш келибсиз! Портфелингиз ёки молиявий саволларингизни ёзинг."
+        'welcome': "Хуш келибсиз! Керакли бўлимни танланг:",
+        'guide': (
+            "БОТ ЙЎРИҚНОМАСИ:\n"
+            "1. Чуқур Таҳлил - акция тикерини ёзинг (масалан: NVDA, AAPL).\n"
+            "2. AI Signal - бугунги график таҳлиллар архиви.\n"
+            "3. График Сканер - график расмини юборинг.\n"
+            "4. Молиявий Луғат - атама ёзинг (масалан: P/E, RSI, ROE).\n"
+            "5. Риск Менежмент - 'TICKER БАЛАНС ФОИЗ' ёзинг (масалан: NVDA 1000 2).\n"
+            "6. Backtest - шарт ва муддат ёзинг (масалан: NVDA RSI 30 дан юқорига бузиш, охирги 1 йил).\n"
+            "7. AI Ёрдам - эркин савол беринг."
+        ),
+        'deep_prompt': "🔎 Чуқур Таҳлил: Акция тикерини ёзинг (масалан: NVDA, AAPL, TSLA).",
+        'dict_prompt': "📖 Молиявий луғат: Кўрсаткич номини ёзинг (масалан: P/E, EPS, RSI).",
+        'risk_prompt': "🛡️ Риск менеджмент: 'TICKER БАЛАНС ФОИЗ' кўринишида ёзинг (масалан: NVDA 100 2).",
+        'backtest_prompt': (
+            "🧪 Backtest сўрови:\n"
+            "Аниқ структурада ёзинг: [Акция] + [Шарт/Индикатор] + [Вақт оралиғи]\n"
+            "Масалан: NVDA акцияси RSI 30 зонасини юқорига бузган ҳолатлари, охирги 1 йил."
+        ),
+        'ai_help': "🤖 AI Ёрдамчи: Портфел ёки саволингизни ёзинг."
     },
     'RU': {
-        'welcome': "Добро пожаловать! Пожалуйста, выберите язык:",
-        'guide': "ИНСТРУКЦИЯ ПО БОТУ:\n1. Глубокий Анализ - фундаментальный и технический анализ акции.\n2. AI Signal - автоматические сигналы по стратегии.\n3. График Сканнер - анализ отправленного графика.\n4. Финансовый Словарь - объяснение показателей.\n5. Риск Менежмент - расчет безопасного лота.\n6. Backtest - проверка стратегии.\n7. AI Помощник - ответы на вопросы.\n8. Инструкция - данное руководство.",
-        'dict_prompt': "Режим финансового словаря. Введите название показателя для объяснения (например: P/E, EPS). Не пишите тикер акции!",
-        'risk_prompt': "Риск менеджмент. Введите ваш общий баланс и процент риска (например: 100 2).",
-        'ai_help': "Добро пожаловать в AI Помощник! Задайте вопрос по вошему портфелю."
+        'welcome': "Добро пожаловать! Выберите раздел:",
+        'guide': (
+            "ИНСТРУКЦИЯ ПО БОТУ:\n"
+            "1. Глубокий Анализ - введите тикер акции (например: NVDA, AAPL).\n"
+            "2. AI Signal - архив сегодняшних анализов графиков.\n"
+            "3. График Сканнер - отправьте скриншот графика.\n"
+            "4. Финансовый Словарь - введите термин (например: P/E, RSI, ROE).\n"
+            "5. Риск Менежмент - введите 'TICKER БАЛАНС ПРОЦЕНТ' (например: NVDA 1000 2).\n"
+            "6. Backtest - укажите условие и период (например: NVDA пробой RSI 30 вверх за последний год).\n"
+            "7. AI Помощник - задайте вопрос."
+        ),
+        'deep_prompt': "🔎 Глубокий Анализ: Введите тикер акции (например: NVDA, AAPL, TSLA).",
+        'dict_prompt': "📖 Финансовый словарь: Введите название показателя (например: P/E, EPS, RSI).",
+        'risk_prompt': "🛡️ Риск менеджмент: Введите 'TICKER БАЛАНС ПРОЦЕНТ' (например: NVDA 100 2).",
+        'backtest_prompt': (
+            "🧪 Запрос Backtest:\n"
+            "Напишите по структуре: [Акция] + [Условие/Индикатор] + [Период]\n"
+            "Например: пробой RSI 30 вверх по NVDA за последний год."
+        ),
+        'ai_help': "🤖 AI Помощник: Напишите ваш вопрос по портфелю или рынку."
     }
 }
+
+def send_safe(chat_id: int, text: str, reply_markup=None, reply_to: types.Message = None):
+    """Markdown xatosi chiqsa, oddiy matn sifatida yuboradi."""
+    try:
+        if reply_to:
+            return bot.reply_to(reply_to, text, parse_mode='Markdown', reply_markup=reply_markup)
+        return bot.send_message(chat_id, text, parse_mode='Markdown', reply_markup=reply_markup)
+    except Exception:
+        if reply_to:
+            return bot.reply_to(reply_to, text, reply_markup=reply_markup)
+        return bot.send_message(chat_id, text, reply_markup=reply_markup)
+
+def ask_gemini(prompt: str, system_instruction: str = None) -> str:
+    config = genai_types.GenerateContentConfig(system_instruction=system_instruction) if system_instruction else None
+    response = client.models.generate_content(
+        model=MODEL_NAME,
+        contents=prompt,
+        config=config
+    )
+    return response.text or "Javob qaytarilmadi."
 
 def get_keyboard(lang: str, mode: str = 'main', is_admin: bool = False, vip_active: bool = False):
     markup = types.ReplyKeyboardMarkup(resize_keyboard=True)
     if mode == 'lang':
         markup.row("O‘zbekcha (Lotin)", "Ўзбекча (Кирилл)", "Русский")
         return markup
-    
+
     if vip_active:
         markup.row("🔙 Oddiy rejimga qaytish")
-        markup.add(types.KeyboardButton("👑 VIP Ustoz Rejimi Faol (Har qanday savolni berishingiz mumkin)"))
+        markup.row("💡 So‘rov yozish qoidasi")
         return markup
 
     btn_names = {
-        'UZ_LAT': ["🔎 Chuqur Tahlil", "📡 AI Signal", "📊 Grafik Skaner", "📖 Moliyaviy Lug‘at", 
-                   "🛡️ Risk Menejment", "🧪 Backtest", "🤖 AI Yordam", "ℹ️ Bot Yo‘riqnomasi"],
-        'UZ_CYR': ["🔎 Чуқур Таҳлил", "📡 AI Signal", "📊 График Сканер", "📖 Молиявий Луғат", 
-                   "🛡️ Риск Менежмент", "🧪 Backtest", "🤖 AI Ёрдам", "ℹ️ Бот ЙўриҚномаси"],
-        'RU': ["🔎 Глубокий Анализ", "📡 AI Signal", "📊 График Сканнер", "📖 Финансовый Словарь", 
-               "🛡️ Риск Менежмент", "🧪 Backtest", "🤖 AI Помощник", "ℹ️ Инструкция"]
+        'UZ_LAT': [
+            "🔎 Chuqur Tahlil", "📡 AI Signal", "📊 Grafik Skaner", "📖 Moliyaviy Lug‘at",
+            "🛡️ Risk Menejment", "🧪 Backtest", "🤖 AI Yordam", "ℹ️ Bot Yo‘riqnomasi"
+        ],
+        'UZ_CYR': [
+            "🔎 Чуқур Таҳлил", "📡 AI Signal", "📊 График Сканер", "📖 Молиявий Луғат",
+            "🛡️ Риск Менежмент", "🧪 Backtest", "🤖 AI Ёрдам", "ℹ️ Бот Йўриқномаси"
+        ],
+        'RU': [
+            "🔎 Глубокий Анализ", "📡 AI Signal", "📊 График Сканнер", "📖 Финансовый Словарь",
+            "🛡️ Риск Менежмент", "🧪 Backtest", "🤖 AI Помощник", "ℹ️ Инструкция"
+        ]
     }
     b = btn_names.get(lang, btn_names['UZ_LAT'])
     markup.row(b[0], b[1])
     markup.row(b[2], b[3])
     markup.row(b[4], b[5])
     markup.row(b[6], b[7])
-    
+
     if is_admin:
         markup.row("👑 VIP Admin rejim")
-        
+
     return markup
 
-# Flask Server
+# Flask Server (Render health check uchun)
 app = Flask(__name__)
 
 @app.route("/")
@@ -100,194 +170,277 @@ def run_flask():
     app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
 
 def check_reset_weekly_archive():
-    global WEEKLY_SIGNALS
     current_weekday = time.strftime("%A")
-    if current_weekday == "Monday":
-        if "last_reset" not in STATIC_CACHE or STATIC_CACHE["last_reset"] != time.strftime("%Y-%W"):
-            WEEKLY_SIGNALS.clear()
-            STATIC_CACHE["last_reset"] = time.strftime("%Y-%W")
-            logging.info("Haftalik signal arxivi tozalandi (Yangi dushanba).")
+    current_week = time.strftime("%Y-%W")
+    if current_weekday == "Monday" and STATIC_CACHE.get("last_reset") != current_week:
+        WEEKLY_SIGNALS.clear()
+        STATIC_CACHE["last_reset"] = current_week
+        logging.info("Haftalik signal arxivi tozalandi.")
+
+def get_price_snapshot(ticker: str) -> str:
+    try:
+        hist = yf.Ticker(ticker).history(period="1mo")
+        if hist.empty:
+            return f"{ticker} bo‘yicha yfinance'da narx topilmadi."
+        last_close = hist['Close'].iloc[-1]
+        prev_close = hist['Close'].iloc[-2] if len(hist) > 1 else last_close
+        change_pct = ((last_close - prev_close) / prev_close * 100) if prev_close else 0.0
+        high_1m = hist['High'].max()
+        low_1m = hist['Low'].min()
+        return (
+            f"Ticker: {ticker} | Oxirgi yopilish: ${last_close:.2f} ({change_pct:+.2f}%) | "
+            f"1 oylik min: ${low_1m:.2f}, max: ${high_1m:.2f}"
+        )
+    except Exception as e:
+        logging.warning(f"yfinance xatosi ({ticker}): {e}")
+        return f"{ticker} bo‘yicha jonli narx olinmadi."
+
+def run_risk_calc(chat_id: int, lang: str, is_admin: bool, parts: list):
+    ticker = parts[0].upper()
+    balance = float(parts[1])
+    risk_percent = float(parts[2])
+    hist = yf.Ticker(ticker).history(period="1mo")
+    if hist.empty:
+        send_safe(chat_id, f"❌ `{ticker}` uchun narx topilmadi.", get_keyboard(lang, is_admin=is_admin))
+        return
+    close_price = float(hist['Close'].iloc[-1])
+    risk_usd = balance * (risk_percent / 100.0)
+    sl_price = close_price * 0.95
+    tp1_price = close_price * 1.05
+    shares_amount = int(risk_usd / (close_price * 0.05)) if close_price > 0 else 0
+    response_text = (
+        f"🛡️ *{ticker} - Risk Menejmenti*\n"
+        f"💰 Balans: ${balance:.2f} | Xavf: {risk_percent}% (${risk_usd:.2f})\n"
+        f"🟢 Kirish: ${close_price:.2f}\n"
+        f"🔴 SL (-5%): ${sl_price:.2f}\n"
+        f"🎯 TP (+5%): ${tp1_price:.2f}\n"
+        f"📊 Hajm: {shares_amount} dona"
+    )
+    send_safe(chat_id, response_text, get_keyboard(lang, is_admin=is_admin))
 
 @bot.message_handler(commands=['start'])
 def start(message: types.Message):
-    msg_text = "Tilni tanlang / Тилни танланг / Выберите язык:"
-    bot.send_message(message.chat.id, msg_text, reply_markup=get_keyboard('', 'lang'))
+    USER_STATES[message.chat.id] = None
+    bot.send_message(
+        message.chat.id,
+        "Tilni tanlang / Тилни танланг / Выберите язык:",
+        reply_markup=get_keyboard('', 'lang')
+    )
 
 @bot.message_handler(func=lambda m: m.text in ["O‘zbekcha (Lotin)", "Ўзбекча (Кирилл)", "Русский"])
 def set_lang(message: types.Message):
     lang_map = {"O‘zbekcha (Lotin)": 'UZ_LAT', "Ўзбекча (Кирилл)": 'UZ_CYR', "Русский": 'RU'}
     lang = lang_map.get(message.text, 'UZ_LAT')
     USER_LANGUAGES[message.chat.id] = lang
+    USER_STATES[message.chat.id] = None
     is_admin = (message.chat.id == ADMIN_ID)
     bot.send_message(message.chat.id, GUIDES[lang]['welcome'], reply_markup=get_keyboard(lang, is_admin=is_admin))
+
+@bot.message_handler(content_types=['photo'])
+def handle_photo(message: types.Message):
+    chat_id = message.chat.id
+    lang = USER_LANGUAGES.get(chat_id, 'UZ_LAT')
+    is_admin = (chat_id == ADMIN_ID)
+    is_vip = VIP_STATUS.get(chat_id, False)
+
+    file_id = message.photo[-1].file_id
+    file_info = bot.get_file(file_id)
+    downloaded_file = bot.download_file(file_info.file_path)
+
+    wait_msg = bot.send_message(chat_id, "📊 Grafik tahlil qilinmoqda...")
+
+    if is_vip:
+        prompt = (
+            "👑 VIP USTOZ REJIMI: Ushbu grafikni (yoki portfel/opsionlar rasmini) chuqur va aniq tahlil qiling. "
+            "Trend, qo‘llab-quvvatlash/qarshilik zonalari, likvidlik, xavf va foyda nisbatini ko‘rsating."
+        )
+        prefix = "📊 *VIP Ustoz Tahlili*:\n\n"
+    else:
+        prompt = (
+            "Siz professional bozor tahlilchisiz. Ushbu grafikni tahlil qiling: "
+            "trend yo‘nalishi, qo‘llab-quvvatlash va qarshilik zonalari, indikator/sham signallari hamda kirish/chiqish darajalari."
+        )
+        prefix = "📊 *Grafik tahlili*:\n\n"
+
+    try:
+        response = client.models.generate_content(
+            model=MODEL_NAME,
+            contents=[genai_types.Part.from_bytes(data=downloaded_file, mime_type='image/jpeg'), prompt]
+        )
+        analysis_result = response.text or "Tahlil matni qaytarilmadi."
+        current_day = time.strftime("%Y-%m-%d")
+        WEEKLY_SIGNALS.setdefault(current_day, []).append(analysis_result[:600])
+        try:
+            bot.delete_message(chat_id, wait_msg.message_id)
+        except Exception:
+            pass
+        send_safe(chat_id, prefix + analysis_result, get_keyboard(lang, is_admin=is_admin, vip_active=is_vip), reply_to=message)
+    except Exception as e:
+        logging.error(f"Rasm tahlili xatosi: {e}")
+        send_safe(chat_id, "❌ Rasmni tahlil qilishda xatolik yuz berdi.", get_keyboard(lang, is_admin=is_admin, vip_active=is_vip))
 
 @bot.message_handler(func=lambda m: True)
 def router(message: types.Message):
     chat_id = message.chat.id
     lang = USER_LANGUAGES.get(chat_id, 'UZ_LAT')
-    text = message.text.strip()
+    text = (message.text or "").strip()
     is_admin = (chat_id == ADMIN_ID)
     is_vip = VIP_STATUS.get(chat_id, False)
 
-    if not lang:
-        start(message)
-        return
-
     check_reset_weekly_archive()
 
-    # VIP Rejimni boshqarish
+    if not text:
+        return
+
+    # VIP rejimni yoqish / o'chirish
     if text == "👑 VIP Admin rejim" and is_admin:
         VIP_STATUS[chat_id] = True
-        bot.send_message(chat_id, "👑 VIP Ustoz rejimi yoqildi. Men sizning yaqin do'stingiz, ustozingiz va yordamchingizman. Istalgan savolingizni bering!", reply_markup=get_keyboard(lang, is_admin=is_admin, vip_active=True))
+        USER_STATES[chat_id] = None
+        send_safe(
+            chat_id,
+            "👑 VIP Ustoz rejimi yoqildi. Savol bering yoki grafik rasmini yuboring.",
+            get_keyboard(lang, is_admin=is_admin, vip_active=True)
+        )
         return
 
     if text == "🔙 Oddiy rejimga qaytish" and is_admin:
         VIP_STATUS[chat_id] = False
-        bot.send_message(chat_id, "Oddiy rejimga qaytildi.", reply_markup=get_keyboard(lang, is_admin=is_admin, vip_active=False))
+        USER_STATES[chat_id] = None
+        send_safe(chat_id, "Oddiy rejimga qaytildi.", get_keyboard(lang, is_admin=is_admin, vip_active=False))
         return
 
-    # Agar VIP rejimda bo'lsa, maxsus muloqot va chuqur tahlil
+    if text == "💡 So‘rov yozish qoidasi":
+        send_safe(
+            chat_id,
+            "📌 *Aniq so‘rov formulasi:*\n"
+            "`[Aksiya/Ticker]` + `[Shart yoki ko‘rsatkich]` + `[Vaqt oralig‘i]`\n\n"
+            "Masalan:\n"
+            "• `NVDA aksiyasi RSI 30 zonasini yuqoriga buzgan holatlari foizini tahlil qil, oxirgi 1 yil.`\n"
+            "• `AAPL fundamental ko‘rsatkichlari va texnik holatini bahola.`",
+            get_keyboard(lang, is_admin=is_admin, vip_active=is_vip)
+        )
+        return
+
+    # VIP rejimda matnli suhbat
     if is_vip:
-        if message.content_type == 'photo':
-            process_vip_image_analysis(message)
-        else:
-            process_vip_conversation(message)
+        wait_msg = bot.send_message(chat_id, "⏳ VIP Ustoz javob tayyorlamoqda...")
+        system_instruction = (
+            "Siz foydalanuvchining shaxsiy VIP ustozisiz. Javoblarni aniq, tushunarli va amaliy bering. "
+            "Foydalanuvchi qaysi tilda (Lotin, Kirill yoki Ruscha) yozsa, o‘sha tilda javob qaytaring."
+        )
+        try:
+            ans = ask_gemini(text, system_instruction=system_instruction)
+            try:
+                bot.delete_message(chat_id, wait_msg.message_id)
+            except Exception:
+                pass
+            send_safe(chat_id, ans, get_keyboard(lang, is_admin=is_admin, vip_active=True), reply_to=message)
+        except Exception as e:
+            logging.error(f"VIP suhbat xatosi: {e}")
+            send_safe(chat_id, "❌ VIP rejimda javob olishda xatolik yuz berdi.", get_keyboard(lang, is_admin=is_admin, vip_active=True))
         return
 
-    # Oddiy rejim menyulari
-    if "Yo‘riqnoma" in text or "Инструкция" in text:
-        bot.send_message(chat_id, GUIDES[lang]['guide'], reply_markup=get_keyboard(lang, is_admin=is_admin))
+    # Menyu tugmalari
+    if "Chuqur Tahlil" in text or "Чуқур Таҳлил" in text or "Глубокий Анализ" in text:
+        USER_STATES[chat_id] = 'DEEP_ANALYSIS'
+        send_safe(chat_id, GUIDES[lang]['deep_prompt'], get_keyboard(lang, is_admin=is_admin))
         return
-    
+
+    if "Grafik Skaner" in text or "График Сканер" in text or "График Сканнер" in text:
+        USER_STATES[chat_id] = 'CHART_SCAN'
+        send_safe(chat_id, "📊 Iltimos, tahlil qilinadigan aksiya grafigi rasmini (skrinshot) yuboring.", get_keyboard(lang, is_admin=is_admin))
+        return
+
+    if "Yo‘riqnoma" in text or "Йўриқнома" in text or "Инструкция" in text:
+        USER_STATES[chat_id] = None
+        send_safe(chat_id, GUIDES[lang]['guide'], get_keyboard(lang, is_admin=is_admin))
+        return
+
     if "Lug‘at" in text or "Луғат" in text or "Словарь" in text:
-        bot.send_message(chat_id, GUIDES[lang]['dict_prompt'], reply_markup=get_keyboard(lang, is_admin=is_admin))
+        USER_STATES[chat_id] = 'DICT'
+        send_safe(chat_id, GUIDES[lang]['dict_prompt'], get_keyboard(lang, is_admin=is_admin))
         return
 
-    if "Menejment" in text:
-        bot.send_message(chat_id, GUIDES[lang]['risk_prompt'], reply_markup=get_keyboard(lang, is_admin=is_admin))
+    if "Menejment" in text or "Менежмент" in text:
+        USER_STATES[chat_id] = 'RISK'
+        send_safe(chat_id, GUIDES[lang]['risk_prompt'], get_keyboard(lang, is_admin=is_admin))
         return
 
-    if "Yordam" in text or "Помощник" in text:
-        bot.send_message(chat_id, GUIDES[lang]['ai_help'], reply_markup=get_keyboard(lang, is_admin=is_admin))
+    if "Backtest" in text:
+        USER_STATES[chat_id] = 'BACKTEST'
+        send_safe(chat_id, GUIDES[lang]['backtest_prompt'], get_keyboard(lang, is_admin=is_admin))
+        return
+
+    if "Yordam" in text or "Ёрдам" in text or "Помощник" in text:
+        USER_STATES[chat_id] = 'AI_HELP'
+        send_safe(chat_id, GUIDES[lang]['ai_help'], get_keyboard(lang, is_admin=is_admin))
         return
 
     if "AI Signal" in text:
         current_day = time.strftime("%Y-%m-%d")
-        if current_day not in WEEKLY_SIGNALS or not WEEKLY_SIGNALS[current_day]:
-            report = "Bugun uchun hali ma'lumotlar qayd etilmadi yoki 00:00 holati."
+        signals = WEEKLY_SIGNALS.get(current_day, [])
+        if not signals:
+            report = "📡 Bugun uchun hali grafik signallari qayd etilmadi. Rasm yuboring yoki tahlil qiling."
         else:
-            report = f"📅 *{current_day} holatidagi signallar arxivi*:\n" + "\n".join(WEEKLY_SIGNALS[current_day])
-        bot.send_message(chat_id, report, parse_mode='Markdown', reply_markup=get_keyboard(lang, is_admin=is_admin))
+            report = f"📡 *{current_day} signallar arxivi*:\n\n" + "\n\n---\n\n".join(signals[-3:])
+        send_safe(chat_id, report, get_keyboard(lang, is_admin=is_admin))
         return
 
-    # Rasm yuborilganda tahlil qilish (Oddiy foydalanuvchilar uchun)
-    if message.content_type == 'photo':
-        process_image_analysis(message, is_admin)
-        return
-
-    # Kiritilgan matn yoki ticker boyicha tahlil
+    # Risk menejment formati: "NVDA 100 2"
     parts = text.split()
-    if len(parts) >= 3 and parts[1].isdigit() and parts[2].isdigit():
-        ticker = parts[0].upper()
+    if len(parts) >= 3 and parts[1].replace('.', '', 1).isdigit() and parts[2].replace('.', '', 1).isdigit():
         try:
-            balance = float(parts[1])
-            risk_percent = float(parts[2])
-            stock = yf.Ticker(ticker)
-            hist = stock.history(period="1mo")
-            if hist.empty:
-                bot.send_message(chat_id, "Noto'g'ri ticker.", reply_markup=get_keyboard(lang, is_admin=is_admin))
-                return
-            close_price = hist['Close'].iloc[-1]
-            risk_usd = balance * (risk_percent / 100)
-            sl_price = close_price * 0.95
-            tp1_price = close_price * 1.05
-            shares_amount = int(risk_usd / (close_price * 0.05)) if close_price > 0 else 0
-            response_text = f"🛡️ *{ticker} - Risk Menejmenti*\n💰 Balans: ${balance:.2f} | Xavf: {risk_percent}%\n🟢 Kirish: ${close_price:.2f}\n🔴 SL: ${sl_price:.2f}\n🎯 TP: ${tp1_price:.2f}\n📊 Hajm: {shares_amount} dona"
-            bot.send_message(chat_id, response_text, parse_mode='Markdown', reply_markup=get_keyboard(lang, is_admin=is_admin))
+            run_risk_calc(chat_id, lang, is_admin, parts)
+            USER_STATES[chat_id] = None
             return
         except Exception as e:
-            logging.error(f"Xatolik: {e}")
+            logging.error(f"Risk hisoblash xatosi: {e}")
 
-    bot.send_message(chat_id, "So'rov qabul qilindi, tahlil qilinmoqda...", reply_markup=get_keyboard(lang, is_admin=is_admin))
+    # Holat bo'yicha ishlov berish
+    state = USER_STATES.get(chat_id)
+    wait_msg = bot.send_message(chat_id, "⏳ Tahlil qilinmoqda...")
 
-# VIP Rejimdagi suhbat va tahlil logikasi
-def process_vip_conversation(message: types.Message):
-    user_text = message.text
-    system_instruction = (
-        "Siz foydalanuvchining shaxsiy VIP ustozisiz, yaqin do'sti, tajribali maslahatchisi va ishonchli hamrosisiz. "
-        "Foydalanuvchi bilan juda samimiy, hurmatli va yaqin munosabatda bo'ling (kerak bo'lsa aka-ukadek, ustoz-shogirddek). "
-        "Savollarga qisqa qochdi-ketdi emas, balki chuqur, tushunarli va batafsil javob bering. "
-        "Foydalanuvchi qaysi tilda (Lotin, Kirill yoki Ruscha) yozsa, aynan o'sha tilda va scriptda javob qaytaring."
-    )
     try:
-        response = client.models.generate_content(
-            model='gemini-3.5-flash',
-            contents=user_text,
-            config=genai_types.GenerateContentConfig(system_instruction=system_instruction)
-        )
-        bot.reply_to(message, response.text, parse_mode='Markdown')
-    except Exception as e:
-        bot.reply_to(message, "VIP rejimda javob olishda xatolik yuz berdi.")
-        logging.error(f"VIP suhbat xatosi: {e}")
+        if state == 'DICT':
+            prompt = f"Moliyaviy atamani oddiy va aniq tushuntirib bering, formula va amaliy misol keltiring: {text}"
+            ans = ask_gemini(prompt)
+        elif state == 'BACKTEST':
+            prompt = (
+                f"Quyidagi backtest so‘rovini tahlil qiling: '{text}'. "
+                "Shart qanday tekshirilishini, ehtimoliy ijobiy/salbiy ssenariylarni va qanday ma'lumotlar kerakligini aniq yozing. "
+                "(Eslatma: real tarixiy tik ma'lumotlari bo‘lmaganda taxminiy baho berilayotganini eslating.)"
+            )
+            ans = ask_gemini(prompt)
+        elif state == 'DEEP_ANALYSIS' or (len(text) <= 8 and text.isalpha()):
+            ticker = text.upper()
+            snap = get_price_snapshot(ticker)
+            prompt = (
+                f"{snap}\nShu aksiya bo‘yicha qisqa va aniq fundamental + texnik tahlil yozing "
+                "(asosiy kuchli tomonlar, xavflar, kuzatish darajalari)."
+            )
+            ans = ask_gemini(prompt)
+        else:
+            ans = ask_gemini(text)
 
-# VIP Rejimda rasm (grafik, portfel) tahlili
-def process_vip_image_analysis(message: types.Message):
-    file_id = message.photo[-1].file_id
-    file_info = bot.get_file(file_id)
-    downloaded_file = bot.download_file(file_info.file_path)
-    
-    prompt = (
-        "👑 VIP USTOZ REJIMI: Ushbu grafikni (yoki portfel/opsionlar rasmini) o'ta chuqur professional va batafsil tahlil qiling. "
-        "Barcha texnik va fundamental jihatlarni, shamlar shakllanishini, likvidlik zonalarini, xavf va foyda nisbatini aniq ko'rsating. "
-        "Tahlilni o'z shogirdiga yo'l-yo'riq ko'rsatayotgan tajribali ustozdek samimiy va ishonchli uslubda yetkazing."
-    )
-    try:
-        response = client.models.generate_content(
-            model='gemini-3.5-flash',
-            contents=[genai_types.Part.from_bytes(data=downloaded_file, mime_type='image/jpeg'), prompt]
-        )
-        bot.reply_to(message, f"📊 *VIP Ustoz Tahlili*:\n\n{response.text}", parse_mode='Markdown')
+        USER_STATES[chat_id] = None
+        try:
+            bot.delete_message(chat_id, wait_msg.message_id)
+        except Exception:
+            pass
+        send_safe(chat_id, ans, get_keyboard(lang, is_admin=is_admin), reply_to=message)
     except Exception as e:
-        bot.reply_to(message, "Rasm tahlil qilishda xatolik yuz berdi.")
-        logging.error(f"VIP rasm tahlili xatosi: {e}")
-
-def process_image_analysis(message: types.Message, is_admin: bool):
-    file_id = message.photo[-1].file_id
-    file_info = bot.get_file(file_id)
-    downloaded_file = bot.download_file(file_info.file_path)
-    
-    prompt = ("Siz professional bozor tahlilchisiz. Ushbu grafikni chuqur tahlil qiling. "
-              "Trend yo'nalishi, qo'llab-quvvatlash va qarshilik zonalari, indikatorlar signallari hamda kirish/chiqish nuqtalarini aniqlang.")
-    
-    try:
-        response = client.models.generate_content(
-            model='gemini-3.5-flash',
-            contents=[genai_types.Part.from_bytes(data=downloaded_file, mime_type='image/jpeg'), prompt]
-        )
-        analysis_result = response.text
-        
-        current_day = time.strftime("%Y-%m-%d")
-        if current_day not in WEEKLY_SIGNALS:
-            WEEKLY_SIGNALS[current_day] = []
-        WEEKLY_SIGNALS[current_day].append(analysis_result)
-        
-        bot.reply_to(message, f"📊 *Grafik tahlili*:\n\n{analysis_result}", parse_mode='Markdown')
-    except Exception as e:
-        bot.reply_to(message, "Grafikni tahlil qilishda xatolik yuz berdi.")
-        logging.error(f"Rasm tahlili xatosi: {e}")
+        logging.error(f"Router Gemini xatosi: {e}")
+        send_safe(chat_id, "❌ So‘rovni bajarishda xatolik yuz berdi. API kalit yoki model nomini tekshiring.", get_keyboard(lang, is_admin=is_admin))
 
 def send_morning_digest():
-    prompt = ("Siz professional bozor tahlilchisiz. Bugungi kun uchun makroiqtisodiy yangiliklar, "
-              "sektorlar holati, VIX va Greed Index tahlili hamda xavf-xatar ogohlantirishini yozing.")
+    prompt = (
+        "Bugungi kun uchun makroiqtisodiy holat, bozor kayfiyati (VIX, Fear & Greed), "
+        "asosiy sektorlar va risk ogohlantirishini qisqa va aniq yozing."
+    )
     try:
-        response = client.models.generate_content(
-    model='gemini-3.5-flash',
-    contents=prompt
-)
-
-        digest_text = response.text
-        if CHANNEL_ID != "@your_channel":
-            bot.send_message(CHANNEL_ID, f"🌅 **Ertalabki Bozor Dayjesti**\n\n{digest_text}", parse_mode='Markdown')
+        digest_text = ask_gemini(prompt)
+        if CHANNEL_ID and CHANNEL_ID != "@your_channel":
+            bot.send_message(CHANNEL_ID, f"🌅 *Ertalabki Bozor Dayjesti*\n\n{digest_text}", parse_mode='Markdown')
         logging.info("Dayjest yuborildi.")
     except Exception as e:
         logging.error(f"Dayjest xatosi: {e}")
@@ -301,4 +454,4 @@ def run_scheduler():
 if __name__ == '__main__':
     threading.Thread(target=run_flask, daemon=True).start()
     threading.Thread(target=run_scheduler, daemon=True).start()
-    bot.infinity_polling()
+    bot.infinity_polling(skip_pending=True, timeout=30, long_polling_timeout=20)
