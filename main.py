@@ -37,9 +37,6 @@ btn_names = {
     ]
 }
 
-
-
-
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
 TOKEN: Final = os.getenv("BOT_TOKEN", "")
@@ -53,13 +50,11 @@ if not TOKEN or not GEMINI_API_KEY:
 bot = TeleBot(TOKEN)
 client = genai.Client(api_key=GEMINI_API_KEY)
 
-# Model nomi (agar akkauntingizda boshqa model faol bo'lsa, shu yerdan o'zgartiring)
 MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
 
-# Xotira va foydalanuvchi holatlari
 STATIC_CACHE = {}
 USER_LANGUAGES = {}   # chat_id -> 'UZ_LAT' | 'UZ_CYR' | 'RU'
-USER_STATES = {}      # chat_id -> 'DEEP_ANALYSIS' | 'DICT' | 'RISK' | 'BACKTEST' | 'AI_HELP' | None
+USER_STATES = {}      # chat_id -> 'DEEP_ANALYSIS' | 'CHART_SCAN' | 'DICT' | 'RISK' | 'BACKTEST' | 'AI_HELP' | None
 WEEKLY_SIGNALS = {}   # 'YYYY-MM-DD' -> list[str]
 VIP_STATUS = {}       # chat_id -> bool
 
@@ -163,42 +158,65 @@ def get_keyboard(lang: str, mode: str = 'main', is_admin: bool = False, vip_acti
         markup.row("💡 So‘rov yozish qoidasi")
         return markup
 
-    
-   
-   
-    
-    
-
-
-   # Klaviaturada barcha 12 tugmani to'g'ri joylashtirish
-markup = types.ReplyKeyboardMarkup(resize_keyboard=True)
-markup.row(b[0], b[1], b[2])
-markup.row(b[3], b[4], b[5])
-markup.row(b[6], b[7], b[8])
-markup.row(b[9], b[10], b[11])
-
-# Yangi tugmalar uchun handler'lar (namuna)
-@bot.message_handler(func=lambda message: message.text in [name for sublist in btn_names.values() for name in sublist if "SEC" in name or "Rasmiy" in name])
-def sec_handler(message):
-    bot.reply_to(message, "SEC rasmiy ma'lumotlari va so'nggi hisobotlar tizimi yuklanmoqda...")
-
-@bot.message_handler(func=lambda message: message.text in [name for sublist in btn_names.values() for name in sublist if "Top" in name or "Сигнал" in name])
-def top_signals_handler(message):
-    bot.reply_to(message, "AI tomonidan tahlil qilingan eng yuqori daromadli signallar ro'yxati shakllantirilmoqda...")
-
-@bot.message_handler(func=lambda message: message.text in [name for sublist in btn_names.values() for name in sublist if "Portfel" in name])
-def portfolio_handler(message):
-    bot.reply_to(message, "Investorlar portfeli monitoringi va aktivlar tahlili bo'limiga xush kelibsiz.")
-
-@bot.message_handler(func=lambda message: message.text in [name for sublist in btn_names.values() for name in sublist if "Bozor" in name or "Обзор" in name])
-def market_review_handler(message):
-    bot.reply_to(message, "Bozorning umumiy ahvoli va global iqtisodiy xulosalar tayyorlanmoqda...")
-
+    b = btn_names.get(lang, btn_names['UZ_LAT'])
+    markup.row(b[0], b[1], b[2])
+    markup.row(b[3], b[4], b[5])
+    markup.row(b[6], b[7], b[8])
+    markup.row(b[9], b[10], b[11])
 
     if is_admin:
         markup.row("👑 VIP Admin rejim")
 
     return markup
+
+# Yangi tugmalar uchun handler'lar
+@bot.message_handler(func=lambda message: message.text in [
+    name for sublist in btn_names.values() for name in sublist if "SEC" in name or "Rasmiy" in name
+])
+def sec_handler(message: types.Message):
+    lang = USER_LANGUAGES.get(message.chat.id, 'UZ_LAT')
+    is_admin = (message.chat.id == ADMIN_ID)
+    bot.reply_to(
+        message,
+        "SEC rasmiy ma'lumotlari va so'nggi hisobotlar tizimi yuklanmoqda...",
+        reply_markup=get_keyboard(lang, is_admin=is_admin)
+    )
+
+@bot.message_handler(func=lambda message: message.text in [
+    name for sublist in btn_names.values() for name in sublist if "Top" in name or "Сигнал" in name
+])
+def top_signals_handler(message: types.Message):
+    lang = USER_LANGUAGES.get(message.chat.id, 'UZ_LAT')
+    is_admin = (message.chat.id == ADMIN_ID)
+    bot.reply_to(
+        message,
+        "AI tomonidan tahlil qilingan eng yuqori daromadli signallar ro'yxati shakllantirilmoqda...",
+        reply_markup=get_keyboard(lang, is_admin=is_admin)
+    )
+
+@bot.message_handler(func=lambda message: message.text in [
+    name for sublist in btn_names.values() for name in sublist if "Portfel" in name or "Портфель" in name
+])
+def portfolio_handler(message: types.Message):
+    lang = USER_LANGUAGES.get(message.chat.id, 'UZ_LAT')
+    is_admin = (message.chat.id == ADMIN_ID)
+    bot.reply_to(
+        message,
+        "Investorlar portfeli monitoringi va aktivlar tahlili bo'limiga xush kelibsiz.",
+        reply_markup=get_keyboard(lang, is_admin=is_admin)
+    )
+
+@bot.message_handler(func=lambda message: message.text in [
+    name for sublist in btn_names.values() for name in sublist if "Bozor" in name or "Обзор" in name
+])
+def market_review_handler(message: types.Message):
+    lang = USER_LANGUAGES.get(message.chat.id, 'UZ_LAT')
+    is_admin = (message.chat.id == ADMIN_ID)
+    bot.reply_to(
+        message,
+        "Bozorning umumiy ahvoli va global iqtisodiy xulosalar tayyorlanmoqda...",
+        reply_markup=get_keyboard(lang, is_admin=is_admin)
+    )
 
 # Flask Server (Render health check uchun)
 app = Flask(__name__)
@@ -224,11 +242,11 @@ def get_price_snapshot(ticker: str) -> str:
         hist = yf.Ticker(ticker).history(period="1mo")
         if hist.empty:
             return f"{ticker} bo‘yicha yfinance'da narx topilmadi."
-        last_close = hist['Close'].iloc[-1]
-        prev_close = hist['Close'].iloc[-2] if len(hist) > 1 else last_close
+        last_close = float(hist['Close'].iloc[-1])
+        prev_close = float(hist['Close'].iloc[-2]) if len(hist) > 1 else last_close
         change_pct = ((last_close - prev_close) / prev_close * 100) if prev_close else 0.0
-        high_1m = hist['High'].max()
-        low_1m = hist['Low'].min()
+        high_1m = float(hist['High'].max())
+        low_1m = float(hist['Low'].min())
         return (
             f"Ticker: {ticker} | Oxirgi yopilish: ${last_close:.2f} ({change_pct:+.2f}%) | "
             f"1 oylik min: ${low_1m:.2f}, max: ${high_1m:.2f}"
@@ -334,7 +352,6 @@ def router(message: types.Message):
     if not text:
         return
 
-    # VIP rejimni yoqish / o'chirish
     if text == "👑 VIP Admin rejim" and is_admin:
         VIP_STATUS[chat_id] = True
         USER_STATES[chat_id] = None
@@ -363,7 +380,6 @@ def router(message: types.Message):
         )
         return
 
-    # VIP rejimda matnli suhbat
     if is_vip:
         wait_msg = bot.send_message(chat_id, "⏳ VIP Ustoz javob tayyorlamoqda...")
         system_instruction = (
@@ -382,13 +398,12 @@ def router(message: types.Message):
             send_safe(chat_id, "❌ VIP rejimda javob olishda xatolik yuz berdi.", get_keyboard(lang, is_admin=is_admin, vip_active=True))
         return
 
-    # Menyu tugmalari
     if "Chuqur Tahlil" in text or "Чуқур Таҳлил" in text or "Глубокий Анализ" in text:
         USER_STATES[chat_id] = 'DEEP_ANALYSIS'
         send_safe(chat_id, GUIDES[lang]['deep_prompt'], get_keyboard(lang, is_admin=is_admin))
         return
 
-    if "Grafik Skaner" in text or "График Сканер" in text or "График Сканнер" in text:
+    if "Grafik Skaner" in text or "График Сканер" in text:
         USER_STATES[chat_id] = 'CHART_SCAN'
         send_safe(chat_id, "📊 Iltimos, tahlil qilinadigan aksiya grafigi rasmini (skrinshot) yuboring.", get_keyboard(lang, is_admin=is_admin))
         return
@@ -418,7 +433,7 @@ def router(message: types.Message):
         send_safe(chat_id, GUIDES[lang]['ai_help'], get_keyboard(lang, is_admin=is_admin))
         return
 
-    if "AI Signal" in text:
+    if "AI Signal" in text or "AI Сигнал" in text or "ИИ Сигналы" in text:
         current_day = time.strftime("%Y-%m-%d")
         signals = WEEKLY_SIGNALS.get(current_day, [])
         if not signals:
@@ -428,7 +443,6 @@ def router(message: types.Message):
         send_safe(chat_id, report, get_keyboard(lang, is_admin=is_admin))
         return
 
-    # Risk menejment formati: "NVDA 100 2"
     parts = text.split()
     if len(parts) >= 3 and parts[1].replace('.', '', 1).isdigit() and parts[2].replace('.', '', 1).isdigit():
         try:
@@ -438,7 +452,6 @@ def router(message: types.Message):
         except Exception as e:
             logging.error(f"Risk hisoblash xatosi: {e}")
 
-    # Holat bo'yicha ishlov berish
     state = USER_STATES.get(chat_id)
     wait_msg = bot.send_message(chat_id, "⏳ Tahlil qilinmoqda...")
 
@@ -496,4 +509,9 @@ def run_scheduler():
 if __name__ == '__main__':
     threading.Thread(target=run_flask, daemon=True).start()
     threading.Thread(target=run_scheduler, daemon=True).start()
-    bot.infinity_polling(skip_pending=True, timeout=30, long_polling_timeout=20)
+    while True:
+        try:
+            bot.infinity_polling(skip_pending=True, timeout=30, long_polling_timeout=20)
+        except Exception as e:
+            logging.error(f"Polling xatosi: {e}")
+            time.sleep(5)
