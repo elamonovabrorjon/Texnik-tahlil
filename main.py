@@ -10,7 +10,34 @@ from telebot import TeleBot, types
 from google import genai
 from google.genai import types as genai_types
 
-b = btn_names.get(lang, btn_names['UZ_LAT']
+btn_names = {
+    'UZ_LAT': [
+        "🔍 Chuqur Tahlil", "📈 AI Signal",
+        "📊 Grafik Skaner", "📖 Moliyaviy Lug‘at",
+        "🛡️ Risk Menejment", "📝 Backtest",
+        "🤖 AI Yordam", "📋 Bot Yo‘riqnomasi",
+        "🌐 SEC Rasmiy", "🔥 Top Signallar",
+        "💼 Investorlar Portfeli", "⚡ Bozor Xulosasi"
+    ],
+    'UZ_CYR': [
+        "🔍 Чуқур Таҳлил", "📈 AI Сигнал",
+        "📊 График Сканер", "📖 Молиявий Луғат",
+        "🛡️ Риск Менежмент", "📝 Бэктест",
+        "🤖 AI Ёрдам", "📋 Бот Йўриқномаси",
+        "🌐 SEC Расмий", "🔥 Топ Сигналлар",
+        "💼 Инвесторлар Портфели", "⚡ Бозор Хулосаси"
+    ],
+    'RU': [
+        "🔍 Глубокий Анализ", "📈 ИИ Сигналы",
+        "📊 График Сканнер", "📖 Финансовый Словарь",
+        "🛡️ Риск Менежмент", "📝 Бэктест",
+        "🤖 ИИ Помощник", "📋 Инструкция по боту",
+        "🌐 Официальный SEC", "🔥 Топ Сигналов",
+        "💼 Портфель Инвесторов", "⚡ Обзор Рынка"
+    ]
+}
+
+
 
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -138,7 +165,7 @@ def get_keyboard(lang: str, mode: str = 'main', is_admin: bool = False, vip_acti
 
     
    
-    btn_names = {
+   
     'UZ_LAT': [
         "🔍 Chuqur Tahlil", "📈 AI Signal",
         "📊 Grafik Skaner", "📖 Moliyaviy Lug‘at",
