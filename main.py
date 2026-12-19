@@ -136,7 +136,7 @@ def get_keyboard(lang: str, mode: str = 'main', is_admin: bool = False, vip_acti
 
     
    
-   btn_names = {
+    btn_names = {
     'UZ_LAT': [
         "🔍 Chuqur Tahlil", "📈 AI Signal",
         "📊 Grafik Skaner", "📖 Moliyaviy Lug‘at",
