@@ -134,24 +134,58 @@ def get_keyboard(lang: str, mode: str = 'main', is_admin: bool = False, vip_acti
         return markup
 
     btn_names = {
-        'UZ_LAT': [
-            "🔎 Chuqur Tahlil", "📡 AI Signal", "📊 Grafik Skaner", "📖 Moliyaviy Lug‘at",
-            "🛡️ Risk Menejment", "🧪 Backtest", "🤖 AI Yordam", "ℹ️ Bot Yo‘riqnomasi"
-        ],
-        'UZ_CYR': [
-            "🔎 Чуқур Таҳлил", "📡 AI Signal", "📊 График Сканер", "📖 Молиявий Луғат",
-            "🛡️ Риск Менежмент", "🧪 Backtest", "🤖 AI Ёрдам", "ℹ️ Бот Йўриқномаси"
-        ],
-        'RU': [
-            "🔎 Глубокий Анализ", "📡 AI Signal", "📊 График Сканнер", "📖 Финансовый Словарь",
-            "🛡️ Риск Менежмент", "🧪 Backtest", "🤖 AI Помощник", "ℹ️ Инструкция"
-        ]
-    }
-    b = btn_names.get(lang, btn_names['UZ_LAT'])
-    markup.row(b[0], b[1])
-    markup.row(b[2], b[3])
-    markup.row(b[4], b[5])
-    markup.row(b[6], b[7])
+   
+    'UZ_LAT': [
+        "🔍 Chuqur Tahlil", "📈 AI Signal",
+        "📊 Grafik Skaner", "📖 Moliyaviy Lug‘at",
+        "🛡️ Risk Menejment", "📝 Backtest",
+        "🤖 AI Yordam", "📋 Bot Yo‘riqnomasi",
+        "🌐 SEC Rasmiy", "🔥 Top Signallar",
+        "💼 Investorlar Portfeli", "⚡ Bozor Xulosasi"
+    ],
+    'UZ_CYR': [
+        "🔍 Чуқур Таҳлил", "📈 AI Сигнал",
+        "📊 График Сканер", "📖 Молиявий Луғат",
+        "🛡️ Риск Менежмент", "📝 Бэктест",
+        "🤖 AI Ёрдам", "📋 Бот Йўриқномаси",
+        "🌐 SEC Расмий", "🔥 Топ Сигналлар",
+        "💼 Инвесторлар Портфели", "⚡ Бозор Хулосаси"
+    ],
+    'RU': [
+        "🔍 Глубокий Анализ", "📈 ИИ Сигналы",
+        "📊 График Сканнер", "📖 Финансовый Словарь",
+        "🛡️ Риск Менежмент", "📝 Бэктест",
+        "🤖 ИИ Помощник", "📋 Инструкция по боту",
+        "🌐 Официальный SEC", "🔥 Топ Сигналов",
+        "💼 Портфель Инвесторов", "⚡ Обзор Рынка"
+    ]
+}
+
+
+   # Klaviaturada barcha 12 tugmani to'g'ri joylashtirish
+b = btn_names.get(lang, btn_names['UZ_LAT'])
+markup.row(b[0], b[1], b[2])
+markup.row(b[3], b[4], b[5])
+markup.row(b[6], b[7], b[8])
+markup.row(b[9], b[10], b[11])
+
+# Yangi tugmalar uchun handler'lar (namuna)
+@bot.message_handler(func=lambda message: message.text in [name for sublist in btn_names.values() for name in sublist if "SEC" in name or "Rasmiy" in name])
+def sec_handler(message):
+    bot.reply_to(message, "SEC rasmiy ma'lumotlari va so'nggi hisobotlar tizimi yuklanmoqda...")
+
+@bot.message_handler(func=lambda message: message.text in [name for sublist in btn_names.values() for name in sublist if "Top" in name or "Сигнал" in name])
+def top_signals_handler(message):
+    bot.reply_to(message, "AI tomonidan tahlil qilingan eng yuqori daromadli signallar ro'yxati shakllantirilmoqda...")
+
+@bot.message_handler(func=lambda message: message.text in [name for sublist in btn_names.values() for name in sublist if "Portfel" in name])
+def portfolio_handler(message):
+    bot.reply_to(message, "Investorlar portfeli monitoringi va aktivlar tahlili bo'limiga xush kelibsiz.")
+
+@bot.message_handler(func=lambda message: message.text in [name for sublist in btn_names.values() for name in sublist if "Bozor" in name or "Обзор" in name])
+def market_review_handler(message):
+    bot.reply_to(message, "Bozorning umumiy ahvoli va global iqtisodiy xulosalar tayyorlanmoqda...")
+
 
     if is_admin:
         markup.row("👑 VIP Admin rejim")
