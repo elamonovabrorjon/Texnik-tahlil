@@ -171,7 +171,7 @@ def get_keyboard(lang: str, mode: str = 'main', is_admin: bool = False, vip_acti
 
 
    # Klaviaturada barcha 12 tugmani to'g'ri joylashtirish
-
+markup = types.ReplyKeyboardMarkup(resize_keyboard=True)
 markup.row(b[0], b[1], b[2])
 markup.row(b[3], b[4], b[5])
 markup.row(b[6], b[7], b[8])
