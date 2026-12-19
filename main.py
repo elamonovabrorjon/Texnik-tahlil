@@ -8,7 +8,9 @@ import schedule
 import yfinance as yf
 from telebot import TeleBot, types
 from google import genai
-from google.genai import types as genai_types b = btn_names.get(lang, btn_names['UZ_LAT']
+from google.genai import types as genai_types
+
+b = btn_names.get(lang, btn_names['UZ_LAT']
 
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
