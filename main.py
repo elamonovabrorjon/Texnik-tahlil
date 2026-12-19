@@ -9,6 +9,7 @@ import yfinance as yf
 from telebot import TeleBot, types
 from google import genai
 from google.genai import types as genai_types
+b = btn_names.get(lang, btn_names['UZ_LAT'])
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
@@ -133,7 +134,7 @@ def get_keyboard(lang: str, mode: str = 'main', is_admin: bool = False, vip_acti
         markup.row("💡 So‘rov yozish qoidasi")
         return markup
 
-    btn_names = {
+    
    
     'UZ_LAT': [
         "🔍 Chuqur Tahlil", "📈 AI Signal",
@@ -163,7 +164,7 @@ def get_keyboard(lang: str, mode: str = 'main', is_admin: bool = False, vip_acti
 
 
    # Klaviaturada barcha 12 tugmani to'g'ri joylashtirish
-b = btn_names.get(lang, btn_names['UZ_LAT'])
+
 markup.row(b[0], b[1], b[2])
 markup.row(b[3], b[4], b[5])
 markup.row(b[6], b[7], b[8])
