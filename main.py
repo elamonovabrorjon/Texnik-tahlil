@@ -190,7 +190,7 @@ def get_keyboard(lang: str, mode: str = 'main', is_admin: bool = False, vip_acti
         "🤖 ИИ Помощник", "📋 Инструкция по боту",
         "🌐 Официальный SEC", "🔥 Топ Сигналов",
         "💼 Портфель Инвесторов", "⚡ Обзор Рынка"
-    ] }
+    ] 
     
 
 
