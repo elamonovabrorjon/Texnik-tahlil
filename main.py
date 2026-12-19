@@ -160,7 +160,7 @@ def get_keyboard(lang: str, mode: str = 'main', is_admin: bool = False, vip_acti
         "🌐 Официальный SEC", "🔥 Топ Сигналов",
         "💼 Портфель Инвесторов", "⚡ Обзор Рынка"
     ]
-}
+
 
 
    # Klaviaturada barcha 12 tugmani to'g'ri joylashtirish
