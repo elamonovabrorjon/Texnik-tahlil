@@ -136,6 +136,7 @@ def get_keyboard(lang: str, mode: str = 'main', is_admin: bool = False, vip_acti
 
     
    
+   btn_names = {
     'UZ_LAT': [
         "🔍 Chuqur Tahlil", "📈 AI Signal",
         "📊 Grafik Skaner", "📖 Moliyaviy Lug‘at",
@@ -144,6 +145,7 @@ def get_keyboard(lang: str, mode: str = 'main', is_admin: bool = False, vip_acti
         "🌐 SEC Rasmiy", "🔥 Top Signallar",
         "💼 Investorlar Portfeli", "⚡ Bozor Xulosasi"
     ],
+
     'UZ_CYR': [
         "🔍 Чуқур Таҳлил", "📈 AI Сигнал",
         "📊 График Сканер", "📖 Молиявий Луғат",
