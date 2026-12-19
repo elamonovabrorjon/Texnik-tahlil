@@ -6,3 +6,4 @@ numpy
 google-genai
 schedule
 sec-edgar-downloader
+openpyxl
