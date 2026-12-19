@@ -2,6 +2,7 @@ import os
 import time
 import threading
 import logging
+import requests
 from flask import Flask
 from typing import Final
 import schedule
@@ -43,6 +44,7 @@ TOKEN: Final = os.getenv("BOT_TOKEN", "")
 GEMINI_API_KEY: Final = os.getenv("GEMINI_API_KEY", "")
 CHANNEL_ID = os.getenv("CHANNEL_ID", "-1003705704983")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "745170275"))
+SEC_USER_AGENT: Final = os.getenv("SEC_USER_AGENT", "MarketPulseBot contact@example.com")
 
 if not TOKEN or not GEMINI_API_KEY:
     logging.error("BOT_TOKEN yoki GEMINI_API_KEY topilmadi!")
@@ -54,9 +56,108 @@ MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
 
 STATIC_CACHE = {}
 USER_LANGUAGES = {}   # chat_id -> 'UZ_LAT' | 'UZ_CYR' | 'RU'
-USER_STATES = {}      # chat_id -> 'DEEP_ANALYSIS' | 'CHART_SCAN' | 'DICT' | 'RISK' | 'BACKTEST' | 'AI_HELP' | None
+USER_STATES = {}      # chat_id -> 'DEEP_ANALYSIS' | 'CHART_SCAN' | 'DICT' | 'RISK' | 'BACKTEST' | 'AI_HELP' | 'SEC_LOOKUP' | None
 WEEKLY_SIGNALS = {}   # 'YYYY-MM-DD' -> list[str]
 VIP_STATUS = {}       # chat_id -> bool
+
+# --- SEC EDGAR CLIENT ---
+sec_session = requests.Session()
+sec_session.headers.update({
+    "User-Agent": SEC_USER_AGENT,
+    "Accept-Encoding": "gzip, deflate",
+})
+_SEC_TICKER_MAP = None
+_SEC_TICKER_MAP_TS = 0.0
+
+def _sec_get_json(url: str, timeout: int = 20) -> dict:
+    time.sleep(0.15)  # SEC fair-access rate limit uchun
+    resp = sec_session.get(url, timeout=timeout)
+    resp.raise_for_status()
+    return resp.json()
+
+def get_sec_ticker_map() -> dict:
+    global _SEC_TICKER_MAP, _SEC_TICKER_MAP_TS
+    now = time.time()
+    if _SEC_TICKER_MAP is not None and (now - _SEC_TICKER_MAP_TS) < 86400:
+        return _SEC_TICKER_MAP
+    data = _sec_get_json("https://www.sec.gov/files/company_tickers.json")
+    mapping = {}
+    for item in data.values():
+        ticker = str(item.get("ticker", "")).upper()
+        cik_str = str(item.get("cik_str", "")).zfill(10)
+        if ticker:
+            mapping[ticker] = {
+                "cik": cik_str,
+                "title": item.get("title", ticker),
+            }
+    _SEC_TICKER_MAP = mapping
+    _SEC_TICKER_MAP_TS = now
+    return mapping
+
+def fetch_sec_report(ticker: str) -> str:
+    ticker = ticker.upper().strip()
+    ticker_map = get_sec_ticker_map()
+    info = ticker_map.get(ticker)
+    if not info:
+        return f"❌ `{ticker}` bo‘yicha SEC EDGAR'da kompaniya topilmadi."
+
+    cik = info["cik"]
+    company_name = info["title"]
+    sub_url = f"https://data.sec.gov/submissions/CIK{cik}.json"
+    sub = _sec_get_json(sub_url)
+
+    recent = sub.get("filings", {}).get("recent", {})
+    forms = recent.get("form", [])
+    dates = recent.get("filingDate", [])
+    accs = recent.get("accessionNumber", [])
+    docs = recent.get("primaryDocument", [])
+
+    target_forms = {"10-K", "10-Q", "8-K"}
+    filings_lines = []
+    for form, fdate, acc, doc in zip(forms, dates, accs, docs):
+        if form in target_forms:
+            acc_no_dash = acc.replace("-", "")
+            cik_int = str(int(cik))
+            doc_url = f"https://www.sec.gov/Archives/edgar/data/{cik_int}/{acc_no_dash}/{doc}"
+            filings_lines.append(f"• *{form}* — {fdate} | [Hujjat]({doc_url})")
+            if len(filings_lines) >= 6:
+                break
+
+    # XBRL Company Facts (asosiy ko'rsatkichlar)
+    facts_lines = []
+    try:
+        facts = _sec_get_json(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json")
+        us_gaap = facts.get("facts", {}).get("us-gaap", {})
+        tags = [
+            ("Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax"),
+            ("Net Income", "NetIncomeLoss"),
+            ("Total Assets", "Assets"),
+        ]
+        for label, tag in tags:
+            tag_obj = us_gaap.get(tag)
+            if not tag_obj:
+                continue
+            usd_items = tag_obj.get("units", {}).get("USD", [])
+            if not usd_items:
+                continue
+            latest = max(usd_items, key=lambda x: x.get("end", ""))
+            val = latest.get("val")
+            end = latest.get("end", "")
+            form = latest.get("form", "")
+            if isinstance(val, (int, float)):
+                facts_lines.append(f"• {label}: ${val:,.0f} ({form}, {end})")
+    except Exception as e:
+        logging.warning(f"SEC companyfacts xatosi ({ticker}): {e}")
+
+    out = [
+        f"🏛 *{company_name}* (`{ticker}`) — CIK: `{cik}`",
+        "",
+        "📄 *So‘nggi SEC hisobotlari:*",
+        *(filings_lines or ["• 10-K/10-Q/8-K topilmadi"]),
+    ]
+    if facts_lines:
+        out.extend(["", "📊 *XBRL so‘nggi ko‘rsatkichlar:*", *facts_lines])
+    return "\n".join(out)
 
 GUIDES = {
     'UZ_LAT': {
@@ -69,9 +170,11 @@ GUIDES = {
             "4. Moliyaviy Lug‘at - atama yozing (masalan: P/E, RSI, ROE).\n"
             "5. Risk Menejment - 'TICKER BALANS FOIZ' yozing (masalan: NVDA 1000 2).\n"
             "6. Backtest - shart va muddat yozing (masalan: NVDA RSI 30 dan yuqoriga buzish, oxirgi 1 yil).\n"
-            "7. AI Yordam - erkin savol bering."
+            "7. SEC Rasmiy - ticker yozing (masalan: AAPL, NVDA) va 10-K/10-Q/8-K hisobotlarni oling.\n"
+            "8. AI Yordam - erkin savol bering."
         ),
         'deep_prompt': "🔎 Chuqur Tahlil: Tahlil qilmoqchi bo‘lgan aksiya tickerini yozing (masalan: NVDA, AAPL, TSLA).",
+        'sec_prompt': "🌐 SEC EDGAR: Ticker yozing (masalan: AAPL, NVDA, MSFT) — rasmiy 10-K/10-Q/8-K va XBRL ma'lumotlarini tortib olaman.",
         'dict_prompt': "📖 Moliyaviy lug‘at: Tushuntirish kerak bo‘lgan ko‘rsatkich nomini yozing (masalan: P/E, EPS, RSI).",
         'risk_prompt': "🛡️ Risk menejment: 'TICKER BALANS FOIZ' ko‘rinishida yozing (masalan: NVDA 100 2).",
         'backtest_prompt': (
@@ -90,17 +193,15 @@ GUIDES = {
             "3. График Сканер - график расмини юборинг.\n"
             "4. Молиявий Луғат - атама ёзинг (масалан: P/E, RSI, ROE).\n"
             "5. Риск Менежмент - 'TICKER БАЛАНС ФОИЗ' ёзинг (масалан: NVDA 1000 2).\n"
-            "6. Backtest - шарт ва муддат ёзинг (масалан: NVDA RSI 30 дан юқорига бузиш, охирги 1 йил).\n"
-            "7. AI Ёрдам - эркин савол беринг."
+            "6. Backtest - шарт ва муддат ёзинг.\n"
+            "7. SEC Расмий - тикер ёзинг (масалан: AAPL, NVDA).\n"
+            "8. AI Ёрдам - эркин савол беринг."
         ),
         'deep_prompt': "🔎 Чуқур Таҳлил: Акция тикерини ёзинг (масалан: NVDA, AAPL, TSLA).",
+        'sec_prompt': "🌐 SEC EDGAR: Тикер ёзинг (масалан: AAPL, NVDA, MSFT).",
         'dict_prompt': "📖 Молиявий луғат: Кўрсаткич номини ёзинг (масалан: P/E, EPS, RSI).",
         'risk_prompt': "🛡️ Риск менеджмент: 'TICKER БАЛАНС ФОИЗ' кўринишида ёзинг (масалан: NVDA 100 2).",
-        'backtest_prompt': (
-            "🧪 Backtest сўрови:\n"
-            "Аниқ структурада ёзинг: [Акция] + [Шарт/Индикатор] + [Вақт оралиғи]\n"
-            "Масалан: NVDA акцияси RSI 30 зонасини юқорига бузган ҳолатлари, охирги 1 йил."
-        ),
+        'backtest_prompt': "🧪 Backtest сўрови: [Акция] + [Шарт/Индикатор] + [Вақт оралиғи].",
         'ai_help': "🤖 AI Ёрдамчи: Портфел ёки саволингизни ёзинг."
     },
     'RU': {
@@ -110,33 +211,38 @@ GUIDES = {
             "1. Глубокий Анализ - введите тикер акции (например: NVDA, AAPL).\n"
             "2. AI Signal - архив сегодняшних анализов графиков.\n"
             "3. График Сканнер - отправьте скриншот графика.\n"
-            "4. Финансовый Словарь - введите термин (например: P/E, RSI, ROE).\n"
-            "5. Риск Менежмент - введите 'TICKER БАЛАНС ПРОЦЕНТ' (например: NVDA 1000 2).\n"
-            "6. Backtest - укажите условие и период (например: NVDA пробой RSI 30 вверх за последний год).\n"
-            "7. AI Помощник - задайте вопрос."
+            "4. Финансовый Словарь - введите термин.\n"
+            "5. Риск Менежмент - 'TICKER БАЛАНС ПРОЦЕНТ'.\n"
+            "6. Backtest - условие и период.\n"
+            "7. Официальный SEC - введите тикер (например: AAPL, NVDA).\n"
+            "8. AI Помощник - задайте вопрос."
         ),
         'deep_prompt': "🔎 Глубокий Анализ: Введите тикер акции (например: NVDA, AAPL, TSLA).",
-        'dict_prompt': "📖 Финансовый словарь: Введите название показателя (например: P/E, EPS, RSI).",
-        'risk_prompt': "🛡️ Риск менеджмент: Введите 'TICKER БАЛАНС ПРОЦЕНТ' (например: NVDA 100 2).",
-        'backtest_prompt': (
-            "🧪 Запрос Backtest:\n"
-            "Напишите по структуре: [Акция] + [Условие/Индикатор] + [Период]\n"
-            "Например: пробой RSI 30 вверх по NVDA за последний год."
-        ),
+        'sec_prompt': "🌐 SEC EDGAR: Введите тикер (например: AAPL, NVDA, MSFT).",
+        'dict_prompt': "📖 Финансовый словарь: Введите название показателя.",
+        'risk_prompt': "🛡️ Риск менеджмент: Введите 'TICKER БАЛАНС ПРОЦЕНТ'.",
+        'backtest_prompt': "🧪 Запрос Backtest: [Акция] + [Условие] + [Период].",
         'ai_help': "🤖 AI Помощник: Напишите ваш вопрос по портфелю или рынку."
     }
 }
 
 def send_safe(chat_id: int, text: str, reply_markup=None, reply_to: types.Message = None):
-    """Markdown xatosi chiqsa, oddiy matn sifatida yuboradi."""
-    try:
-        if reply_to:
-            return bot.reply_to(reply_to, text, parse_mode='Markdown', reply_markup=reply_markup)
-        return bot.send_message(chat_id, text, parse_mode='Markdown', reply_markup=reply_markup)
-    except Exception:
-        if reply_to:
-            return bot.reply_to(reply_to, text, reply_markup=reply_markup)
-        return bot.send_message(chat_id, text, reply_markup=reply_markup)
+    chunks = [text[i:i + 3900] for i in range(0, len(text), 3900)] or [""]
+    last_msg = None
+    for idx, chunk in enumerate(chunks):
+        target_reply = reply_to if idx == 0 else None
+        kb = reply_markup if idx == len(chunks) - 1 else None
+        try:
+            if target_reply:
+                last_msg = bot.reply_to(target_reply, chunk, parse_mode='Markdown', reply_markup=kb, disable_web_page_preview=True)
+            else:
+                last_msg = bot.send_message(chat_id, chunk, parse_mode='Markdown', reply_markup=kb, disable_web_page_preview=True)
+        except Exception:
+            if target_reply:
+                last_msg = bot.reply_to(target_reply, chunk, reply_markup=kb, disable_web_page_preview=True)
+            else:
+                last_msg = bot.send_message(chat_id, chunk, reply_markup=kb, disable_web_page_preview=True)
+    return last_msg
 
 def ask_gemini(prompt: str, system_instruction: str = None) -> str:
     config = genai_types.GenerateContentConfig(system_instruction=system_instruction) if system_instruction else None
@@ -169,18 +275,14 @@ def get_keyboard(lang: str, mode: str = 'main', is_admin: bool = False, vip_acti
 
     return markup
 
-# Yangi tugmalar uchun handler'lar
 @bot.message_handler(func=lambda message: message.text in [
     name for sublist in btn_names.values() for name in sublist if "SEC" in name or "Rasmiy" in name
 ])
 def sec_handler(message: types.Message):
     lang = USER_LANGUAGES.get(message.chat.id, 'UZ_LAT')
     is_admin = (message.chat.id == ADMIN_ID)
-    bot.reply_to(
-        message,
-        "SEC rasmiy ma'lumotlari va so'nggi hisobotlar tizimi yuklanmoqda...",
-        reply_markup=get_keyboard(lang, is_admin=is_admin)
-    )
+    USER_STATES[message.chat.id] = 'SEC_LOOKUP'
+    send_safe(message.chat.id, GUIDES[lang]['sec_prompt'], get_keyboard(lang, is_admin=is_admin), reply_to=message)
 
 @bot.message_handler(func=lambda message: message.text in [
     name for sublist in btn_names.values() for name in sublist if "Top" in name or "Сигнал" in name
@@ -218,7 +320,6 @@ def market_review_handler(message: types.Message):
         reply_markup=get_keyboard(lang, is_admin=is_admin)
     )
 
-# Flask Server (Render health check uchun)
 app = Flask(__name__)
 
 @app.route("/")
@@ -456,7 +557,9 @@ def router(message: types.Message):
     wait_msg = bot.send_message(chat_id, "⏳ Tahlil qilinmoqda...")
 
     try:
-        if state == 'DICT':
+        if state == 'SEC_LOOKUP':
+            ans = fetch_sec_report(text)
+        elif state == 'DICT':
             prompt = f"Moliyaviy atamani oddiy va aniq tushuntirib bering, formula va amaliy misol keltiring: {text}"
             ans = ask_gemini(prompt)
         elif state == 'BACKTEST':
@@ -469,8 +572,13 @@ def router(message: types.Message):
         elif state == 'DEEP_ANALYSIS' or (len(text) <= 8 and text.isalpha()):
             ticker = text.upper()
             snap = get_price_snapshot(ticker)
+            sec_ctx = ""
+            try:
+                sec_ctx = "\n\n" + fetch_sec_report(ticker)
+            except Exception:
+                pass
             prompt = (
-                f"{snap}\nShu aksiya bo‘yicha qisqa va aniq fundamental + texnik tahlil yozing "
+                f"{snap}{sec_ctx}\nShu aksiya bo‘yicha qisqa va aniq fundamental + texnik tahlil yozing "
                 "(asosiy kuchli tomonlar, xavflar, kuzatish darajalari)."
             )
             ans = ask_gemini(prompt)
@@ -484,8 +592,8 @@ def router(message: types.Message):
             pass
         send_safe(chat_id, ans, get_keyboard(lang, is_admin=is_admin), reply_to=message)
     except Exception as e:
-        logging.error(f"Router Gemini xatosi: {e}")
-        send_safe(chat_id, "❌ So‘rovni bajarishda xatolik yuz berdi. API kalit yoki model nomini tekshiring.", get_keyboard(lang, is_admin=is_admin))
+        logging.error(f"Router xatosi: {e}")
+        send_safe(chat_id, "❌ So‘rovni bajarishda xatolik yuz berdi. SEC_USER_AGENT, API kalit yoki model nomini tekshiring.", get_keyboard(lang, is_admin=is_admin))
 
 def send_morning_digest():
     prompt = (
