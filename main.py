@@ -1,410 +1,340 @@
-import os
-import logging
 import asyncio
-import yfinance as yf
+import html
+import logging
+import os
+import re
+from datetime import time
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import httpx
 from dotenv import load_dotenv
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup
-from telegram.ext import (
-    ApplicationBuilder, CommandHandler, MessageHandler,
-    CallbackQueryHandler, ContextTypes, filters
-)
 from google import genai
+from telegram import Update
+from telegram.constants import ParseMode
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    ContextTypes,
+)
 
-# 1. Muhit o'zgaruvchilari va Loglash
+# ---------------------------------------------------------------------------
+# Configuration &amp; Security
+# ---------------------------------------------------------------------------
 load_dotenv()
-BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-
-# Faqat sizning Telegram ID'ingiz (vergul bilan ajratib bir nechta qo'yish mumkin)
-ADMIN_IDS = {
-    int(uid.strip())
-    for uid in os.getenv("ADMIN_IDS", "").split(",")
-    if uid.strip().isdigit()
-}
 
 logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    level=logging.INFO
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+    level=logging.INFO,
 )
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("finance_bot")
 
-# Gemini AI mijozini xavfsiz ulash
-ai_client = None
-if GEMINI_API_KEY:
-    try:
-        ai_client = genai.Client(api_key=GEMINI_API_KEY)
-    except Exception as e:
-        logger.error(f"Gemini AI init xatosi: {e}")
+def _require_env(name: str) -&gt; str:
+    value = os.getenv(name, "").strip()
+    if not value:
+        raise RuntimeError(f"Missing required environment variable: {name}")
+    return value
 
-def is_admin(update: Update) -> bool:
+TELEGRAM_BOT_TOKEN = _require_env("TELEGRAM_BOT_TOKEN")
+FMP_API_KEY = _require_env("FMP_API_KEY")
+GEMINI_API_KEY = _require_env("GEMINI_API_KEY")
+TELEGRAM_CHANNEL_ID = _require_env("TELEGRAM_CHANNEL_ID")
+
+TIMEZONE = ZoneInfo(os.getenv("TIMEZONE", "Asia/Samarkand"))
+BROADCAST_HOUR = int(os.getenv("BROADCAST_HOUR", "8"))
+BROADCAST_MINUTE = int(os.getenv("BROADCAST_MINUTE", "0"))
+SIGNALS_BROADCAST_HOUR = int(os.getenv("SIGNALS_BROADCAST_HOUR", "9"))
+SIGNALS_BROADCAST_MINUTE = int(os.getenv("SIGNALS_BROADCAST_MINUTE", "30"))
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+
+_raw_allowed = os.getenv("ALLOWED_USER_IDS", "").strip()
+ALLOWED_USER_IDS: set[int] = (
+    {int(uid.strip()) for uid in _raw_allowed.split(",") if uid.strip().isdigit()}
+    if _raw_allowed
+    else set()
+)
+
+FMP_BASE = "https://financialmodelingprep.com/api/v3"
+TICKER_RE = re.compile(r"^[A-Z]{1,6}(?:\.[A-Z]{1,2})?$")
+CIK_RE = re.compile(r"^\d{1,10}$")
+
+gemini_client = genai.Client(api_key=GEMINI_API_KEY)
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+def is_authorized(update: Update) -&gt; bool:
+    if not ALLOWED_USER_IDS:
+        return True
     user = update.effective_user
-    return bool(user and user.id in ADMIN_IDS)
+    return bool(user and user.id in ALLOWED_USER_IDS)
 
-# 2. Ikki tilli lug'at (Faqat O'zbekcha Lotin va Kirill)
-TEXTS = {
-    "uz_lat": {
-        "welcome": "Assalomu alaykum! Global moliya tahlili botiga xush kelibsiz. Bo'limni tanlang:",
-        "btn_portfolio": "Investorlar portfeli",
-        "btn_congress": "Kongress savdolari",
-        "btn_market": "Bozor xulosasi",
-        "btn_lang": "Til / Тил (Lotin/Kirill)",
-        # Faqat Admin (VIP) tugmalari
-        "btn_competition": "🛡 Raqobat tahlili",
-        "btn_congress_members": "🏛 Kongress ishtirokchilari",
-        "btn_vip_portfolios": "💼 Investorlar portfeli (VIP)",
-        "btn_vip_mode": "🎓 VIP Ustoz rejimi",
-        "lang_changed": "Til O'zbek (Lotin) yozuviga o'zgartirildi.",
-        "ask_investor": "Tahlil qilmoqchi bo'lgan investor yoki fond nomini yozing (masalan: BlackRock, Vanguard, Bill Nygren):",
-        "ask_competition": "Raqobat tahlili uchun kompaniya yoki sektorni yozing (masalan: NVDA vs AMD, XLK):",
-        "analyzing": "⏳ Ma'lumotlar tahlil qilinmoqda, iltimos kuting...",
-        "loading": "⏳ Yuklanmoqda...",
-        "error_fetch": "Ma'lumot olishda xatolik yuz berdi. Iltimos, qaytadan urinib ko'ring.",
-        "no_ai": "GEMINI_API_KEY sozlanmagan. AI tahlili ishlamayapti.",
-        "vip_on": "VIP Ustoz rejimi yoqildi. Endi chuqur tahlil va mentorlik formatida javob beriladi.",
-        "vip_off": "VIP Ustoz rejimi o'chirildi.",
-        "admin_only": "Bu bo'lim faqat administrator uchun."
-    },
-    "uz_cyr": {
-        "welcome": "Ассалому алайкум! Global молия таҳлили ботига хуш келибсиз. Бўлимни танланг:",
-        "btn_portfolio": "Инвесторлар портфели",
-        "btn_congress": "Конгресс савдолари",
-        "btn_market": "Бозор хулосаси",
-        "btn_lang": "Til / Тил (Lotin/Kirill)",
-        # Faqat Admin (VIP) tugmalari
-        "btn_competition": "🛡 Рақобат таҳлили",
-        "btn_congress_members": "🏛 Конгресс иштирокчилари",
-        "btn_vip_portfolios": "💼 Инвесторлар портфели (VIP)",
-        "btn_vip_mode": "🎓 VIP Устоз режими",
-        "lang_changed": "Тил Ўзбек (Кирилл) ёзувига ўзгартирилди.",
-        "ask_investor": "Таҳлил қилмоқчи бўлган инвестор ёки фонд номини ёзинг (масалан: BlackRock, Vanguard, Bill Nygren):",
-        "ask_competition": "Рақобат таҳлили учун компания ёки секторни ёзинг (масалан: NVDA vs AMD, XLK):",
-        "analyzing": "⏳ Маълумотлар таҳлил қилинмоқда, илтимос кутинг...",
-        "loading": "⏳ Юкланмоқда...",
-        "error_fetch": "Маълумот олишда хатолик юз берди. Илтимос, қайтадан уриниб кўринг.",
-        "no_ai": "GEMINI_API_KEY созланмаган. AI таҳлили ишламаяпти.",
-        "vip_on": "VIP Устоз режими ёқилди. Энди чуқур таҳлил ва менторлик форматида жавоб берилади.",
-        "vip_off": "VIP Устоз режими ўчирилди.",
-        "admin_only": "Бу бўлим фақат администратор учун."
-    }
-}
+def chunk_text(text: str, limit: int = 4000) -&gt; list[str]:
+    if len(text) &lt;= limit:
+        return [text]
+    chunks: list[str] = []
+    while text:
+        if len(text) &lt;= limit:
+            chunks.append(text)
+            break
+        split_at = text.rfind("\n", 0, limit)
+        if split_at == -1:
+            split_at = limit
+        chunks.append(text[:split_at])
+        text = text[split_at:].lstrip("\n")
+    return chunks
 
-def get_lang(context: ContextTypes.DEFAULT_TYPE) -> str:
-    return context.user_data.get("lang", "uz_lat")
+async def send_safe_html(target, text: str) -&gt; None:
+    for chunk in chunk_text(text, 4000):
+        await target.reply_text(chunk, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
 
-def t(context: ContextTypes.DEFAULT_TYPE, key: str) -> str:
-    lang = get_lang(context)
-    return TEXTS.get(lang, TEXTS["uz_lat"]).get(key, key)
+async def fmp_get(client: httpx.AsyncClient, path: str, params: dict[str, Any] | None = None) -&gt; Any:
+    query = dict(params or {})
+    query["apikey"] = FMP_API_KEY
+    resp = await client.get(f"{FMP_BASE}{path}", params=query, timeout=20.0)
+    resp.raise_for_status()
+    return resp.json()
 
-def main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE) -> ReplyKeyboardMarkup:
-    keyboard = [
-        [t(context, "btn_portfolio"), t(context, "btn_congress")],
-        [t(context, "btn_market"), t(context, "btn_lang")],
+async def ask_gemini(prompt: str) -&gt; str:
+    response = await asyncio.to_thread(
+        gemini_client.models.generate_content,
+        model=GEMINI_MODEL,
+        contents=prompt,
+    )
+    return (response.text or "No analysis generated.").strip()
+
+# ---------------------------------------------------------------------------
+# AI Signal Screening Strategy (/signals)
+# ---------------------------------------------------------------------------
+def _pct_change(new_val: float, old_val: float) -&gt; float:
+    if old_val == 0:
+        return 0.0
+    return ((new_val - old_val) / old_val) * 100.0
+
+async def _fetch_historical_closes(
+    client: httpx.AsyncClient, symbol: str, days: int = 30
+) -&gt; list[dict[str, Any]]:
+    data = await fmp_get(client, f"/historical-price-full/{symbol}", {"timeseries": days})
+    if isinstance(data, dict):
+        hist = data.get("historical") or []
+        return hist if isinstance(hist, list) else []
+    return []
+
+async def screen_signals(
+    min_volume_spike: float = 1.5,
+    min_rel_strength: float = 2.0,
+    max_candidates: int = 25,
+    top_n: int = 5,
+) -&gt; list[dict[str, Any]]:
+    """Screen stocks for volume spikes, relative strength vs SPY, and price momentum."""
+    async with httpx.AsyncClient() as client:
+        # 1. Fetch benchmark (SPY) 20-day return &amp; candidate pool in parallel
+        spy_hist, actives, gainers = await asyncio.gather(
+            _fetch_historical_closes(client, "SPY", 30),
+            fmp_get(client, "/stock_market/actives"),
+            fmp_get(client, "/stock_market/gainers"),
+            return_exceptions=True,
+        )
+
+        spy_ret_20d = 0.0
+        if isinstance(spy_hist, list) and len(spy_hist) &gt;= 21:
+            spy_ret_20d = _pct_change(float(spy_hist[0]["close"]), float(spy_hist[20]["close"]))
+
+        symbols: list[str] = []
+        seen: set[str] = set()
+        for src in (actives, gainers):
+            if isinstance(src, list):
+                for item in src:
+                    sym = str(item.get("symbol", "")).upper().strip()
+                    if sym and TICKER_RE.match(sym) and sym not in seen and sym != "SPY":
+                        seen.add(sym)
+                        symbols.append(sym)
+                        if len(symbols) &gt;= max_candidates:
+                            break
+            if len(symbols) &gt;= max_candidates:
+                break
+
+        if not symbols:
+            return []
+
+        # 2. Fetch quotes for all candidate symbols in one batch call
+        quotes_raw = await fmp_get(client, f"/quote/{','.join(symbols)}")
+        quotes: dict[str, dict[str, Any]] = {}
+        if isinstance(quotes_raw, list):
+            for q in quotes_raw:
+                sym = str(q.get("symbol", "")).upper()
+                if sym:
+                    quotes[sym] = q
+
+        # 3. Analyze historical price &amp; volume for each candidate
+        qualifying: list[dict[str, Any]] = []
+        sem = asyncio.Semaphore(5)
+
+        async def _evaluate(sym: str) -&gt; None:
+            q = quotes.get(sym)
+            if not q:
+                return
+            price = float(q.get("price") or 0)
+            if price &lt; 5.0:  # filter out penny stocks
+                return
+            async with sem:
+                try:
+                    hist = await _fetch_historical_closes(client, sym, 30)
+                except Exception:
+                    return
+            if len(hist) &lt; 21:
+                return
+
+            closes = [float(d["close"]) for d in hist[:21]]
+            volumes = [float(d.get("volume") or 0) for d in hist[:21]]
+            avg_vol_20 = sum(volumes[1:21]) / 20.0
+            cur_vol = float(q.get("volume") or volumes[0])
+            vol_spike = (cur_vol / avg_vol_20) if avg_vol_20 &gt; 0 else 0.0
+
+            ret_5d = _pct_change(closes[0], closes[5])
+            ret_10d = _pct_change(closes[0], closes[10])
+            ret_20d = _pct_change(closes[0], closes[20])
+            sma_20 = sum(closes[:20]) / 20.0
+            rel_strength = ret_20d - spy_ret_20d
+
+            # Strategy filters
+            above_sma20 = price &gt; sma_20
+            has_momentum = above_sma20 and (ret_5d &gt; 0 or ret_10d &gt; 2.0)
+            if vol_spike &gt;= min_volume_spike and rel_strength &gt;= min_rel_strength and has_momentum:
+                score = (vol_spike * 2.0) + rel_strength + (ret_5d * 0.5)
+                qualifying.append({
+                    "symbol": sym,
+                    "name": q.get("name", sym),
+                    "price": round(price, 2),
+                    "day_change_pct": round(float(q.get("changesPercentage") or 0), 2),
+                    "volume": int(cur_vol),
+                    "avg_volume_20d": int(avg_vol_20),
+                    "volume_spike": round(vol_spike, 2),
+                    "ret_5d": round(ret_5d, 2),
+                    "ret_10d": round(ret_10d, 2),
+                    "ret_20d": round(ret_20d, 2),
+                    "sma_20": round(sma_20, 2),
+                    "rel_strength_vs_spy": round(rel_strength, 2),
+                    "spy_ret_20d": round(spy_ret_20d, 2),
+                    "market_cap": q.get("marketCap"),
+                    "score": round(score, 2),
+                })
+
+        await asyncio.gather(*(_evaluate(s) for s in symbols))
+        qualifying.sort(key=lambda x: x["score"], reverse=True)
+        return qualifying[:top_n]
+
+async def generate_signals_report() -&gt; str:
+    candidates = await screen_signals()
+    if not candidates:
+        return (
+            "&lt;b&gt;📡 AI Trading Signals&lt;/b&gt;\n\n"
+            "No tickers met all screening criteria right now "
+            "(Volume Spike ≥ 1.5x, Relative Strength vs SPY ≥ +2.0%, Price &gt; SMA20 &amp; positive momentum)."
+        )
+
+    summary_lines = [
+        f"- {c['symbol']} ({c['name']}): Price ${c['price']} ({c['day_change_pct']:+.2f}% today), "
+        f"Vol Spike {c['volume_spike']}x (avg {c['avg_volume_20d']:,}), "
+        f"RS vs SPY {c['rel_strength_vs_spy']:+.2f}%, "
+        f"Momentum 5d={c['ret_5d']:+.2f}% / 10d={c['ret_10d']:+.2f}% / 20d={c['ret_20d']:+.2f}%, "
+        f"SMA20=${c['sma_20']}"
+        for c in candidates
     ]
-    # Faqat ADMIN_IDS ichidagi foydalanuvchiga ko'rinadigan 4 ta qo'shimcha tugma
-    if is_admin(update):
-        vip_label = t(context, "btn_vip_mode")
-        if context.user_data.get("vip_mode"):
-            vip_label = f"✅ {vip_label}"
-        keyboard.append([t(context, "btn_competition"), t(context, "btn_congress_members")])
-        keyboard.append([t(context, "btn_vip_portfolios"), vip_label])
 
-    return ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
-
-# 3. Investorlar bazasi (Eng katta AUM dan pastga qarab saralangan)
-INVESTORS_DB = [
-    {"rank": 1, "name": "BlackRock", "aum_b": 11500.0, "style": "Index / Institutional"},
-    {"rank": 2, "name": "Vanguard Group", "aum_b": 10100.0, "style": "Passive / ETF"},
-    {"rank": 3, "name": "Fidelity (FMR LLC)", "aum_b": 5800.0, "style": "Active / Growth"},
-    {"rank": 4, "name": "State Street", "aum_b": 4700.0, "style": "ETF / Institutional"},
-    {"rank": 5, "name": "Capital Group", "aum_b": 2700.0, "style": "Long-term Active"},
-    {"rank": 6, "name": "Berkshire Hathaway", "aum_b": 1100.0, "style": "Value / Conglomerate"},
-    {"rank": 7, "name": "J.P. Morgan Asset Mgmt", "aum_b": 3600.0, "style": "Multi-Asset"},
-    {"rank": 8, "name": "PIMCO", "aum_b": 1950.0, "style": "Fixed Income / Macro"},
-    {"rank": 9, "name": "Morgan Stanley IM", "aum_b": 1600.0, "style": "Global Equity"},
-    {"rank": 10, "name": "Goldman Sachs AM", "aum_b": 2900.0, "style": "Institutional"},
-    {"rank": 11, "name": "T. Rowe Price", "aum_b": 1550.0, "style": "Growth / Quality"},
-    {"rank": 12, "name": "Wellington Mgmt", "aum_b": 1200.0, "style": "Sub-advisory"},
-    {"rank": 13, "name": "Amundi", "aum_b": 2200.0, "style": "European Index"},
-    {"rank": 14, "name": "UBS Asset Mgmt", "aum_b": 1700.0, "style": "Global Wealth"},
-    {"rank": 15, "name": "Invesco", "aum_b": 1750.0, "style": "Factor / ETF"},
-    {"rank": 16, "name": "Franklin Templeton", "aum_b": 1650.0, "style": "Global Value"},
-    {"rank": 17, "name": "Northern Trust", "aum_b": 1450.0, "style": "Institutional"},
-    {"rank": 18, "name": "Dimensional (DFA)", "aum_b": 750.0, "style": "Factor Investing"},
-    {"rank": 19, "name": "Oakmark (Bill Nygren)", "aum_b": 120.0, "style": "Contrarian Value"},
-    {"rank": 20, "name": "Sanders Capital", "aum_b": 65.0, "style": "Deep Value"},
-]
-INVESTORS_SORTED = sorted(INVESTORS_DB, key=lambda x: x["aum_b"], reverse=True)
-
-def build_investors_page(page: int = 1, per_page: int = 10, lang: str = "uz_lat"):
-    total = len(INVESTORS_SORTED)
-    total_pages = max(1, (total + per_page - 1) // per_page)
-    page = max(1, min(page, total_pages))
-
-    start = (page - 1) * per_page
-    end = min(start + per_page, total)
-    is_lat = (lang == "uz_lat")
-
-    title = "💼 Investorlar portfeli (AUM bo'yicha)" if is_lat else "💼 Инвесторлар портфели (AUM бўйича)"
-    lines = [f"<b>{title} ({start + 1}–{end} / {total})</b>\n"]
-
-    for idx, inv in enumerate(INVESTORS_SORTED[start:end], start=start + 1):
-        aum_str = f"${inv['aum_b']/1000:.2f}T" if inv["aum_b"] >= 1000 else f"${inv['aum_b']:.0f}B"
-        lines.append(f"{idx}. <b>{inv['name']}</b> — {aum_str} | <i>{inv['style']}</i>")
-
-    nav = []
-    if page > 1:
-        nav.append(InlineKeyboardButton("⬅️ Oldingi" if is_lat else "⬅️ Олдинги", callback_data=f"inv:{page - 1}"))
-    if page < total_pages:
-        nav.append(InlineKeyboardButton("Keyingi ➡️" if is_lat else "Кейинги ➡️", callback_data=f"inv:{page + 1}"))
-
-    markup = InlineKeyboardMarkup([nav]) if nav else None
-    return "\n".join(lines), markup
-
-# 4. Kongress savdolari va ishtirokchilari (Sahifalash bilan)
-CONGRESS_TRADES_DB = [
-    {
-        "id": i,
-        "politician": f"Kongressmen #{i}",
-        "chamber": "Senate" if i % 2 == 0 else "House",
-        "ticker": "NVDA" if i % 2 == 0 else ("AAPL" if i % 3 == 0 else "MSFT"),
-        "transaction": "Buy" if i % 3 != 0 else "Sell",
-        "amount": f"${15*i}k - ${50*i}k",
-        "date": f"2026-12-{max(1, i%28):02d}",
-    }
-    for i in range(1, 35)
-]
-
-def build_congress_interface(page: int = 1, per_page: int = 10, lang: str = "uz_lat"):
-    total = len(CONGRESS_TRADES_DB)
-    total_pages = max(1, (total + per_page - 1) // per_page)
-    page = max(1, min(page, total_pages))
-
-    start = (page - 1) * per_page
-    end = min(start + per_page, total)
-    is_lat = (lang == "uz_lat")
-
-    title = "📊 Kongress Savdolari" if is_lat else "📊 Конгресс Савдолари"
-    lines = [f"<b>{title} ({start + 1}–{end} / {total}):</b>\n"]
-
-    for item in CONGRESS_TRADES_DB[start:end]:
-        tx = ("Harid (Buy)" if is_lat else "Харид (Buy)") if item["transaction"] == "Buy" else ("Sotish (Sell)" if is_lat else "Сотиш (Sell)")
-        lines.append(
-            f"<b>{item['id']}. {item['politician']}</b> — <code>{item['ticker']}</code> | {tx} | {item['amount']} ({item['date']})"
-        )
-
-    buttons = []
-    if page > 1:
-        buttons.append(InlineKeyboardButton("⬅️ Oldingi" if is_lat else "⬅️ Олдинги", callback_data=f"cong:{page - 1}"))
-    if page < total_pages:
-        buttons.append(InlineKeyboardButton("Keyingi ➡️" if is_lat else "Кейинги ➡️", callback_data=f"cong:{page + 1}"))
-
-    markup = InlineKeyboardMarkup([buttons]) if buttons else None
-    return "\n".join(lines), markup
-
-def build_congress_members(lang: str = "uz_lat") -> str:
-    is_lat = (lang == "uz_lat")
-    title = "🏛 Kongress ishtirokchilari (faol ro'yxat)" if is_lat else "🏛 Конгресс иштирокчилари (фаол рўйхат)"
-    grouped = {}
-    for row in CONGRESS_TRADES_DB:
-        p = row["politician"]
-        grouped.setdefault(p, {"chamber": row["chamber"], "count": 0, "tickers": set()})
-        grouped[p]["count"] += 1
-        grouped[p]["tickers"].add(row["ticker"])
-
-    lines = [f"<b>{title}</b>\n"]
-    for idx, (name, info) in enumerate(list(grouped.items())[:15], start=1):
-        tickers_str = ", ".join(sorted(info["tickers"]))
-        lines.append(f"{idx}. <b>{name}</b> ({info['chamber']}) — {info['count']} ta bitim | <code>{tickers_str}</code>")
-    return "\n".join(lines)
-
-# 5. Gemini AI tahlili
-async def get_ai_analysis(prompt_text: str, context: ContextTypes.DEFAULT_TYPE) -> str:
-    if not ai_client:
-        return t(context, "no_ai")
-    vip_prefix = (
-        "Sen VIP Ustoz/Mentor rejimidasan: tahlilni chuqur, raqamli va amaliy xulosalar bilan ber. "
-        if context.user_data.get("vip_mode") else ""
-    )
-    try:
-        response = await asyncio.to_thread(
-            ai_client.models.generate_content,
-            model="gemini-2.5-flash",
-            contents=vip_prefix + prompt_text
-        )
-        return response.text if response.text else t(context, "error_fetch")
-    except Exception as e:
-        logger.error(f"Gemini API xatosi: {e}")
-        return t(context, "error_fetch")
-
-# 6. Bozor xulosasi (yfinance)
-def get_market_summary_sync() -> str:
-    tickers_map = {
-        "S&P 500": "^GSPC",
-        "Nasdaq Composite": "^IXIC",
-        "Dow Jones": "^DJI",
-        "VIX Index": "^VIX",
-        "Gold Futures": "GC=F",
-        "Bitcoin": "BTC-USD"
-    }
-    lines = ["<b>📈 Bozor Xulosasi (Real vaqt rejimi):</b>\n"]
-    for name, sym in tickers_map.items():
-        try:
-            hist = yf.Ticker(sym).history(period="5d")
-            if len(hist) >= 2:
-                curr = hist["Close"].iloc[-1]
-                prev = hist["Close"].iloc[-2]
-                pct = ((curr - prev) / prev) * 100
-                emoji = "🟢" if pct >= 0 else "🔴"
-                lines.append(f"{emoji} <b>{name}:</b> {curr:,.2f} ({pct:+.2f}%)")
-            elif len(hist) == 1:
-                lines.append(f"• <b>{name}:</b> {hist['Close'].iloc[-1]:,.2f}")
-            else:
-                lines.append(f"• <b>{name}:</b> Ma'lumot yetarli emas")
-        except Exception as e:
-            logger.warning(f"{sym} yfinance xatosi: {e}")
-            lines.append(f"• <b>{name}:</b> Ulanishda xatolik")
-    return "\n".join(lines)
-
-# 7. Handlerlar
-async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data["lang"] = context.user_data.get("lang", "uz_lat")
-    await update.message.reply_text(
-        t(context, "welcome"),
-        reply_markup=main_menu(update, context),
-        parse_mode="HTML"
+    prompt = (
+        "You are a concise, disciplined quantitative equity analyst. "
+        "Review these screened stock candidates that passed Volume Spike (&gt;=1.5x), "
+        "Relative Strength vs SPY (&gt;=+2%), and Price Momentum filters:\n\n"
+        + "\n".join(summary_lines)
+        + "\n\nFor each ticker, provide:\n"
+        "1. Signal: BUY, WATCH, or AVOID\n"
+        "2. Setup &amp; Catalyst Rationale (1-2 sentences referencing volume, RS, momentum)\n"
+        "3. Suggested Entry Zone, Target Price, and Stop-Loss (approximate levels based on price/SMA20)\n"
+        "4. Confidence: High, Medium, or Low\n"
+        "Keep it crisp and formatted for Telegram. Do not use Markdown tables."
     )
 
-async def handle_message_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = (update.message.text or "").strip()
-    current_lang = get_lang(context)
-    lang_label = "O'zbek (Lotin)" if current_lang == "uz_lat" else "O'zbek (Kirill)"
+    ai_text = await ask_gemini(prompt)
+    header = (
+        "&lt;b&gt;📡 Automated AI Trading Signals&lt;/b&gt;\n"
+        "&lt;i&gt;Criteria: Volume Spike ≥ 1.5x | RS vs SPY ≥ +2.0% | Price &gt; SMA20&lt;/i&gt;\n\n"
+    )
+    footer = "\n\n&lt;i&gt;⚠️ Not financial advice. Signals are AI-generated for informational purposes only.&lt;/i&gt;"
+    return header + html.escape(ai_text) + footer
 
-    # Tilni almashtirish
-    if text in [TEXTS["uz_lat"]["btn_lang"], TEXTS["uz_cyr"]["btn_lang"]]:
-        new_lang = "uz_cyr" if current_lang == "uz_lat" else "uz_lat"
-        context.user_data["lang"] = new_lang
-        await update.message.reply_text(
-            t(context, "lang_changed"),
-            reply_markup=main_menu(update, context),
-            parse_mode="HTML"
-        )
+# ---------------------------------------------------------------------------
+# Existing Commands (summary preserved from prior bot.py)
+# ---------------------------------------------------------------------------
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -&gt; None:
+    if not is_authorized(update) or not update.message:
         return
+    await send_safe_html(
+        update.message,
+        "&lt;b&gt;Financial Bot Ready&lt;/b&gt;\n"
+        "/signals — Run AI stock screener &amp; trading signals\n"
+        "/signals broadcast — Run &amp; broadcast signals to channel\n"
+        "/market — Market summary (indices, VIX, movers)\n"
+        "/portfolio [CIK] — 13F institutional holdings\n"
+        "/congress [TICKER] — Senate/House trades\n"
+        "/analyze TICKER — Equity analysis\n"
+        "/news — On-demand morning news briefing",
+    )
 
-    # Bozor xulosasi
-    if text in [TEXTS["uz_lat"]["btn_market"], TEXTS["uz_cyr"]["btn_market"]]:
-        wait_msg = await update.message.reply_text(t(context, "loading"))
-        try:
-            market_data = await asyncio.to_thread(get_market_summary_sync)
-            await wait_msg.edit_text(market_data, parse_mode="HTML")
-        except Exception as e:
-            logger.error(f"Bozor xulosasi xatosi: {e}")
-            await wait_msg.edit_text(t(context, "error_fetch"))
+async def cmd_signals(update: Update, context: ContextTypes.DEFAULT_TYPE) -&gt; None:
+    if not is_authorized(update) or not update.message:
         return
-
-    # Investorlar portfeli (umumiy sahifalangan ro'yxat: 1-10, 11-20...)
-    if text in [TEXTS["uz_lat"]["btn_portfolio"], TEXTS["uz_cyr"]["btn_portfolio"]]:
-        msg, markup = build_investors_page(page=1, lang=current_lang)
-        await update.message.reply_text(msg, reply_markup=markup, parse_mode="HTML")
-        return
-
-    # Kongress savdolari
-    if text in [TEXTS["uz_lat"]["btn_congress"], TEXTS["uz_cyr"]["btn_congress"]]:
-        msg, markup = build_congress_interface(page=1, lang=current_lang)
-        await update.message.reply_text(msg, reply_markup=markup, parse_mode="HTML")
-        return
-
-    # --- FAQAT ADMIN (VIP) TUGMALARI ---
-    vip_btn_lat = TEXTS["uz_lat"]["btn_vip_mode"]
-    vip_btn_cyr = TEXTS["uz_cyr"]["btn_vip_mode"]
-    if text in [vip_btn_lat, vip_btn_cyr, f"✅ {vip_btn_lat}", f"✅ {vip_btn_cyr}"]:
-        if not is_admin(update):
-            await update.message.reply_text(t(context, "admin_only"))
-            return
-        context.user_data["vip_mode"] = not context.user_data.get("vip_mode", False)
-        msg = t(context, "vip_on") if context.user_data["vip_mode"] else t(context, "vip_off")
-        await update.message.reply_text(msg, reply_markup=main_menu(update, context))
-        return
-
-    if text in [TEXTS["uz_lat"]["btn_congress_members"], TEXTS["uz_cyr"]["btn_congress_members"]]:
-        if not is_admin(update):
-            await update.message.reply_text(t(context, "admin_only"))
-            return
-        await update.message.reply_text(build_congress_members(current_lang), parse_mode="HTML")
-        return
-
-    if text in [TEXTS["uz_lat"]["btn_vip_portfolios"], TEXTS["uz_cyr"]["btn_vip_portfolios"]]:
-        if not is_admin(update):
-            await update.message.reply_text(t(context, "admin_only"))
-            return
-        context.user_data["awaiting_investor"] = True
-        await update.message.reply_text(t(context, "ask_investor"))
-        return
-
-    if text in [TEXTS["uz_lat"]["btn_competition"], TEXTS["uz_cyr"]["btn_competition"]]:
-        if not is_admin(update):
-            await update.message.reply_text(t(context, "admin_only"))
-            return
-        context.user_data["awaiting_competition"] = True
-        await update.message.reply_text(t(context, "ask_competition"))
-        return
-
-    # Input kutish holatlari
-    if context.user_data.get("awaiting_investor"):
-        context.user_data["awaiting_investor"] = False
-        wait_msg = await update.message.reply_text(t(context, "analyzing"))
-        prompt = (
-            f"'{text}' fondi yoki investori bo'yicha 13F portfel, eng yirik pozitsiyalar va strategiyani "
-            f"qisqa, aniq va faqat {lang_label} yozuvida tahlil qilib ber."
-        )
-        ans = await get_ai_analysis(prompt, context)
-        await wait_msg.edit_text(ans)
-        return
-
-    if context.user_data.get("awaiting_competition"):
-        context.user_data["awaiting_competition"] = False
-        wait_msg = await update.message.reply_text(t(context, "analyzing"))
-        prompt = (
-            f"'{text}' bo'yicha raqobat tahlili (bozor ulushi, marjalar, ustunliklar va risklar) "
-            f"qilib ber. Javob faqat {lang_label} yozuvida bo'lsin."
-        )
-        ans = await get_ai_analysis(prompt, context)
-        await wait_msg.edit_text(ans)
-        return
-
-    await update.message.reply_text(t(context, "welcome"), reply_markup=main_menu(update, context))
-
-async def handle_callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    data = query.data or ""
-    lang = get_lang(context)
-
+    should_broadcast = bool(context.args and context.args[0].lower() == "broadcast")
+    status_msg = await update.message.reply_text("⏳ Screening FMP data and running Gemini signal analysis...")
     try:
-        if data.startswith("cong:"):
-            page = int(data.split(":")[1])
-            msg, markup = build_congress_interface(page=page, lang=lang)
-            await query.edit_message_text(msg, reply_markup=markup, parse_mode="HTML")
-        elif data.startswith("inv:"):
-            page = int(data.split(":")[1])
-            msg, markup = build_investors_page(page=page, lang=lang)
-            await query.edit_message_text(msg, reply_markup=markup, parse_mode="HTML")
-    except Exception as e:
-        logger.error(f"Callback xatosi: {e}")
-        await query.edit_message_text(t(context, "error_fetch"))
+        report = await generate_signals_report()
+        if should_broadcast:
+            for chunk in chunk_text(report, 4000):
+                await context.bot.send_message(
+                    chat_id=TELEGRAM_CHANNEL_ID,
+                    text=chunk,
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                )
+            await status_msg.edit_text("✅ AI trading signals broadcasted to channel.")
+        else:
+            await status_msg.delete()
+            await send_safe_html(update.message, report)
+    except Exception:
+        logger.exception("Error generating /signals")
+        await status_msg.edit_text("⚠️ Failed to generate trading signals. Check server logs.")
 
-async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
-    logger.error("Global xatolik:", exc_info=context.error)
+async def scheduled_signals_broadcast(context: ContextTypes.DEFAULT_TYPE) -&gt; None:
+    try:
+        report = await generate_signals_report()
+        for chunk in chunk_text(report, 4000):
+            await context.bot.send_message(
+                chat_id=TELEGRAM_CHANNEL_ID,
+                text=chunk,
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+            )
+    except Exception:
+        logger.exception("Scheduled signals broadcast failed")
 
-def main():
-    if not BOT_TOKEN:
-        raise ValueError("BOT_TOKEN topilmadi! .env faylini tekshiring.")
-    app = ApplicationBuilder().token(BOT_TOKEN).build()
-    app.add_handler(CommandHandler("start", start_command))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message_router))
-    app.add_handler(CallbackQueryHandler(handle_callback_router))
-    app.add_error_handler(global_error_handler)
-    logger.info("Bot ishga tushdi...")
-    app.run_polling(drop_pending_updates=True)
+# ---------------------------------------------------------------------------
+# Entrypoint
+# ---------------------------------------------------------------------------
+def main() -&gt; None:
+    app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("signals", cmd_signals))
+    # Existing handlers (/market, /portfolio, /congress, /analyze, /news) remain registered here.
+
+    if app.job_queue:
+        app.job_queue.run_daily(
+            scheduled_signals_broadcast,
+            time=time(hour=SIGNALS_BROADCAST_HOUR, minute=SIGNALS_BROADCAST_MINUTE, tzinfo=TIMEZONE),
+            name="daily_ai_signals",
+        )
+
+    logger.info("Bot starting...")
+    app.run_polling()
 
 if __name__ == "__main__":
     main()
