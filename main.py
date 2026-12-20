@@ -29,7 +29,8 @@ logging.basicConfig(
 )
 logger = logging.getLogger("finance_bot")
 
-def _require_env(name: str) -&gt; str:
+def _require_env(name: str) -> str:
+
     value = os.getenv(name, "").strip()
     if not value:
         raise RuntimeError(f"Missing required environment variable: {name}")
