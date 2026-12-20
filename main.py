@@ -7,6 +7,7 @@ import re
 import threading
 import time
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, Final, List, Optional, Tuple
 
 import requests
@@ -84,21 +85,28 @@ if not TOKEN or not GEMINI_API_KEY:
 
 bot = TeleBot(TOKEN)
 client = genai.Client(api_key=GEMINI_API_KEY)
-
 MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 
-STATIC_CACHE = {}
-USER_LANGUAGES = {}   # chat_id -> 'UZ_LAT' | 'UZ_CYR' | 'RU'
-USER_STATES = {}      # chat_id -> state
-WEEKLY_SIGNALS = {}   # 'YYYY-MM-DD' -> list[str]
-VIP_STATUS = {}       # chat_id -> bool
+STATIC_CACHE: Dict[str, Any] = {}
+USER_LANGUAGES: Dict[int, str] = {}
+USER_STATES: Dict[int, Optional[str]] = {}
+USER_CONGRESS_PAGE: Dict[int, int] = {}
+WEEKLY_SIGNALS: Dict[str, List[str]] = {}
+VIP_STATUS: Dict[int, bool] = {}
 
+# Keshlar (TTL)
 MARKET_CACHE_TTL = 120
+TOP_CACHE_TTL = 90
+SEC_CACHE_TTL = 900
 CONGRESS_CACHE_TTL = 300
+
 _MARKET_CACHE: Dict[str, Tuple[float, str]] = {}
+_TOP_CACHE: Dict[str, Tuple[float, str]] = {}
+_SEC_CACHE: Dict[str, Tuple[float, str]] = {}
 _CONGRESS_CACHE: Tuple[float, List[Dict[str, Any]]] = (0.0, [])
 _LAST_CONGRESS_RANKED: List[Dict[str, Any]] = []
 _LAST_CONGRESS_SOURCE: str = ""
+_STATE_LOCK = threading.Lock()
 
 GLOSSARY_FOOTER = (
     "Izoh: Revenue - jami tushum. Net Income - sof foyda. "
@@ -106,6 +114,21 @@ GLOSSARY_FOOTER = (
     "13F - yirik fondlar portfeli hisoboti. 10-K - yillik hisobot. "
     "10-Q - choraklik hisobot. 8-K - muhim voqealar. Form 4 - insayder savdosi."
 )
+
+# Raqobat tarmog'i (peer mapping)
+COMPETITOR_PEERS: Dict[str, List[str]] = {
+    "AAPL": ["MSFT", "GOOGL", "SSNLF", "SONY"],
+    "MSFT": ["AAPL", "GOOGL", "AMZN", "ORCL"],
+    "NVDA": ["AMD", "INTC", "AVGO", "QCOM"],
+    "GOOGL": ["META", "MSFT", "AMZN", "SNAP"],
+    "META": ["GOOGL", "SNAP", "PINS", "NFLX"],
+    "AMZN": ["WMT", "SHOP", "MSFT", "GOOGL"],
+    "TSLA": ["RIVN", "LCID", "F", "GM"],
+    "AMD": ["NVDA", "INTC", "AVGO", "ARM"],
+    "AVGO": ["NVDA", "QCOM", "TXN", "MRVL"],
+    "JPM": ["BAC", "GS", "MS", "C"],
+    "KO": ["PEP", "MNST", "KDP", "CELH"],
+}
 
 
 def is_admin_chat(chat_id: int) -> bool:
@@ -157,25 +180,25 @@ sec_session.headers.update({
     "User-Agent": SEC_USER_AGENT,
     "Accept-Encoding": "gzip, deflate",
 })
-_SEC_TICKER_MAP = None
+_SEC_TICKER_MAP: Optional[Dict[str, Dict[str, str]]] = None
 _SEC_TICKER_MAP_TS = 0.0
 
 
-def _sec_get_json(url: str, timeout: int = 20) -> dict:
-    time.sleep(0.15)
+def _sec_get_json(url: str, timeout: Tuple[float, float] = (4.0, 14.0)) -> dict:
+    time.sleep(0.12)
     resp = sec_session.get(url, timeout=timeout)
     resp.raise_for_status()
     return resp.json()
 
 
-def get_sec_ticker_map() -> dict:
+def get_sec_ticker_map() -> Dict[str, Dict[str, str]]:
     global _SEC_TICKER_MAP, _SEC_TICKER_MAP_TS
     now = time.time()
     if _SEC_TICKER_MAP is not None and (now - _SEC_TICKER_MAP_TS) < 86400:
         return _SEC_TICKER_MAP
     try:
         data = _sec_get_json("https://www.sec.gov/files/company_tickers.json")
-        mapping = {}
+        mapping: Dict[str, Dict[str, str]] = {}
         for item in data.values():
             ticker = str(item.get("ticker", "")).upper()
             cik_str = str(item.get("cik_str", "")).zfill(10)
@@ -192,23 +215,16 @@ def get_sec_ticker_map() -> dict:
         return {}
 
 
-def fetch_sec_report(ticker: str) -> str:
+def fetch_sec_data(ticker: str) -> Dict[str, Any]:
     ticker = ticker.upper().strip()
     ticker_map = get_sec_ticker_map()
     info = ticker_map.get(ticker)
     if not info:
-        return append_glossary(f"{ticker} boyicha SEC EDGARda kompaniya topilmadi.")
+        return {"found": False, "ticker": ticker}
 
     cik = info["cik"]
     company_name = info["title"]
-    sub_url = f"https://data.sec.gov/submissions/CIK{cik}.json"
-    try:
-        sub = _sec_get_json(sub_url)
-    except Exception as e:
-        logging.error(f"SEC submissions xatosi ({ticker}): {e}")
-        return append_glossary(
-            f"{company_name} ({ticker}) boyicha SEC hujjatlarini olishda xatolik yuz berdi. Birozdan song qayta urinib koring."
-        )
+    sub = _sec_get_json(f"https://data.sec.gov/submissions/CIK{cik}.json")
 
     recent = sub.get("filings", {}).get("recent", {})
     forms = recent.get("form", [])
@@ -217,18 +233,18 @@ def fetch_sec_report(ticker: str) -> str:
     docs = recent.get("primaryDocument", [])
 
     target_forms = {"10-K", "10-Q", "8-K", "4"}
-    filings_lines = []
+    filings: List[Tuple[str, str, str]] = []
     for form, fdate, acc, doc in zip(forms, dates, accs, docs):
         if form in target_forms:
             acc_no_dash = acc.replace("-", "")
             cik_int = str(int(cik))
             doc_url = f"https://www.sec.gov/Archives/edgar/data/{cik_int}/{acc_no_dash}/{doc}"
             form_display = "Form 4" if form == "4" else form
-            filings_lines.append(f"- {form_display} - {fdate} | {doc_url}")
-            if len(filings_lines) >= 8:
+            filings.append((form_display, fdate, doc_url))
+            if len(filings) >= 8:
                 break
 
-    facts_lines = []
+    facts_rows: List[Tuple[str, str, str, str]] = []
     try:
         facts = _sec_get_json(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json")
         us_gaap = facts.get("facts", {}).get("us-gaap", {})
@@ -250,11 +266,43 @@ def fetch_sec_report(ticker: str) -> str:
                 if latest is None or cand.get("end", "") > latest.get("end", ""):
                     latest = cand
             if latest and isinstance(latest.get("val"), (int, float)):
-                facts_lines.append(
-                    f"- {label}: {format_compact_number(latest['val'])} ({latest.get('form', '')}, {latest.get('end', '')})"
-                )
+                facts_rows.append((
+                    label,
+                    format_compact_number(latest["val"]),
+                    str(latest.get("form", "")),
+                    str(latest.get("end", "")),
+                ))
     except Exception as e:
         logging.warning(f"SEC companyfacts xatosi ({ticker}): {e}")
+
+    return {
+        "found": True,
+        "ticker": ticker,
+        "cik": cik,
+        "name": company_name,
+        "filings": filings,
+        "facts": facts_rows,
+    }
+
+
+def fetch_sec_report(ticker: str) -> str:
+    t = ticker.upper().strip()
+    now = time.monotonic()
+    cached = _SEC_CACHE.get(t)
+    if cached and (now - cached[0]) < SEC_CACHE_TTL:
+        return cached[1]
+
+    try:
+        data = fetch_sec_data(t)
+    except Exception as e:
+        logging.error(f"SEC submissions xatosi ({t}): {e}")
+        return append_glossary(f"{t} boyicha SEC hujjatlarini olishda xatolik yuz berdi.")
+
+    if not data.get("found"):
+        return append_glossary(f"{t} boyicha SEC EDGARda kompaniya topilmadi.")
+
+    filings_lines = [f"- {f} - {d} | {u}" for f, d, u in data["filings"]]
+    facts_lines = [f"- {lbl}: {val} ({frm}, {end})" for lbl, val, frm, end in data["facts"]]
 
     sec_meanings = (
         "SEC Hujjatlari Tushuntirishi:\n"
@@ -265,16 +313,45 @@ def fetch_sec_report(ticker: str) -> str:
     )
 
     out = [
-        f"{company_name} ({ticker}) - CIK: {cik}",
+        f"{data['name']} ({t}) - CIK: {data['cik']}",
         "Songgi SEC hisobotlari:",
         *(filings_lines or ["- Hujjatlar topilmadi"]),
     ]
     if facts_lines:
         out.extend(["XBRL songgi korsatkichlar:", *facts_lines])
     out.append(sec_meanings)
-    return append_glossary("\n".join(out))
+    result = append_glossary("\n".join(out))
+    _SEC_CACHE[t] = (now, result)
+    return result
 
 
+def build_sec_excel_bytes(ticker: str) -> Optional[Tuple[str, io.BytesIO]]:
+    try:
+        data = fetch_sec_data(ticker)
+    except Exception:
+        return None
+    if not data.get("found"):
+        return None
+
+    wb = Workbook()
+    ws_facts = wb.active
+    ws_facts.title = "XBRL Metrics"
+    ws_facts.append(["Company", "Ticker", "CIK", "Metric", "Value", "Form", "Period End"])
+    for lbl, val, frm, end in data["facts"]:
+        ws_facts.append([data["name"], data["ticker"], data["cik"], lbl, val, frm, end])
+
+    ws_filings = wb.create_sheet("SEC Filings")
+    ws_filings.append(["Form", "Filing Date", "URL"])
+    for frm, fdate, url in data["filings"]:
+        ws_filings.append([frm, fdate, url])
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return f"{data['ticker'].lower()}_sec_report.xlsx", buf
+
+
+# Yirik institutsional investorlar (13F)
 INVESTOR_PORTFOLIOS: Dict[str, Dict[str, Any]] = {
     "BLACKROCK": {
         "name": "BlackRock, Inc.",
@@ -348,6 +425,19 @@ def resolve_investor_key(query: str) -> Optional[str]:
     return None
 
 
+def format_investor_holdings_text(fund_key: str) -> str:
+    info = INVESTOR_PORTFOLIOS.get(fund_key.upper())
+    if not info:
+        return ""
+    lines = [f"{info['name']} (CIK: {info['cik']}) - 13F portfel (namuna/oxirgi qayd):"]
+    for i, h in enumerate(info.get("holdings", []), start=1):
+        lines.append(
+            f"{i}. {h['issuer']} | {h['shares']:,} dona | "
+            f"{format_compact_number(h['value_usd'])} | {h['weight_pct']}%"
+        )
+    return "\n".join(lines)
+
+
 def fetch_13f_filings(query: str) -> str:
     q = query.upper().strip()
     matched_key = resolve_investor_key(q)
@@ -382,7 +472,6 @@ def fetch_13f_filings(query: str) -> str:
                 lines.append(f"- {form} - {fdate}: {url}")
                 if len(lines) >= 4:
                     break
-
         if not lines:
             return f"Fond: {matched_name} (CIK: {cik})\n13F hisobotlari topilmadi."
         return f"Fond: {matched_name} (CIK: {cik})\nOxirgi 13F hisobotlar:\n" + "\n".join(lines)
@@ -421,6 +510,7 @@ def build_13f_excel_bytes(fund_key: str) -> Optional[Tuple[str, io.BytesIO]]:
     return f"{fund_key.lower()}_13f.xlsx", buf
 
 
+# Kongress savdolari (sahifalash + shaxsiy portfel + Excel)
 FALLBACK_CONGRESS_TRADES: List[Dict[str, Any]] = [
     {"name": "Nancy Pelosi", "chamber": "House", "ticker": "NVDA", "action": "BUY", "amount_mid": 3000000, "date": "2026-11-18"},
     {"name": "Nancy Pelosi", "chamber": "House", "ticker": "MSFT", "action": "BUY", "amount_mid": 750000, "date": "2026-10-22"},
@@ -432,6 +522,8 @@ FALLBACK_CONGRESS_TRADES: List[Dict[str, Any]] = [
     {"name": "Markwayne Mullin", "chamber": "Senate", "ticker": "CVX", "action": "SELL", "amount_mid": 32500, "date": "2026-10-12"},
     {"name": "Michael McCaul", "chamber": "House", "ticker": "AVGO", "action": "BUY", "amount_mid": 175000, "date": "2026-11-12"},
     {"name": "Susan Collins", "chamber": "Senate", "ticker": "JNJ", "action": "BUY", "amount_mid": 32500, "date": "2026-10-18"},
+    {"name": "Brian Higgins", "chamber": "House", "ticker": "MSFT", "action": "BUY", "amount_mid": 50000, "date": "2026-09-25"},
+    {"name": "Shelley Moore Capito", "chamber": "Senate", "ticker": "PG", "action": "BUY", "amount_mid": 32500, "date": "2026-09-14"},
 ]
 
 
@@ -475,7 +567,7 @@ def fetch_congress_trades_cached() -> Tuple[List[Dict[str, Any]], str]:
     if not CONGRESS_DATA_URL:
         return FALLBACK_CONGRESS_TRADES, "fallback_no_url"
     try:
-        resp = requests.get(CONGRESS_DATA_URL, timeout=10)
+        resp = requests.get(CONGRESS_DATA_URL, timeout=(4.0, 10.0))
         resp.raise_for_status()
         ctype = (resp.headers.get("Content-Type") or "").lower()
         body = resp.text
@@ -494,7 +586,7 @@ def fetch_congress_trades_cached() -> Tuple[List[Dict[str, Any]], str]:
         return FALLBACK_CONGRESS_TRADES, "fallback_error"
 
 
-def rank_top_congress_traders(trades: List[Dict[str, Any]], limit: int = 10) -> List[Dict[str, Any]]:
+def rank_congress_traders(trades: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     grouped: Dict[str, Dict[str, Any]] = defaultdict(lambda: {
         "name": "", "chamber": "", "trade_count": 0, "volume_mid": 0.0,
         "buys": 0, "sells": 0, "tickers": set(), "trades": [],
@@ -511,27 +603,47 @@ def rank_top_congress_traders(trades: List[Dict[str, Any]], limit: int = 10) -> 
             g["sells"] += 1
         g["tickers"].add(t["ticker"])
         g["trades"].append(t)
-    ranked = sorted(grouped.values(), key=lambda x: (x["trade_count"], x["volume_mid"]), reverse=True)[:limit]
+    ranked = sorted(grouped.values(), key=lambda x: (x["volume_mid"], x["trade_count"]), reverse=True)
     for item in ranked:
         item["trades"].sort(key=lambda x: x["date"], reverse=True)
     return ranked
 
 
-def format_congress_top(ranked: List[Dict[str, Any]], source: str) -> str:
-    lines = [f"Eng faol 10 Kongress ishtirokchisi manba {source}:"]
-    for i, p in enumerate(ranked, start=1):
+def format_congress_page(ranked: List[Dict[str, Any]], source: str, page: int = 0, page_size: int = 10) -> str:
+    total = len(ranked)
+    total_pages = max(1, (total + page_size - 1) // page_size)
+    page = max(0, min(page, total_pages - 1))
+    start = page * page_size
+    chunk = ranked[start:start + page_size]
+
+    lines = [f"Kongress Savdolari (Sahifa {page + 1}/{total_pages}, manba: {source}):"]
+    for idx, p in enumerate(chunk, start=1):
         lines.append(
-            f"{i}. {p['name']} {p['chamber']} - {p['trade_count']} bitim, "
+            f"{idx}. {p['name']} ({p['chamber']}) - {p['trade_count']} bitim, "
             f"hajm ~{format_compact_number(p['volume_mid'])}, BUY {p['buys']}, SELL {p['sells']}"
         )
-    lines.append("Excel olish uchun congress excel deb yozing.")
+    lines.append(
+        "\nSiyosatchi portfeliga kirish uchun raqamini (1..10) yoki ismini yozing. "
+        "Keyingi 10 talik uchun 'next', oldingi uchun 'prev', Excel uchun 'congress excel'."
+    )
+    return "\n".join(lines)
+
+
+def format_congress_portfolio(person: Dict[str, Any], source: str) -> str:
+    lines = [
+        f"{person['name']} ({person['chamber']}) - Shaxsiy bitimlar portfeli (manba: {source})",
+        f"Jami bitim: {person['trade_count']} | Hajm: ~{format_compact_number(person['volume_mid'])} | BUY: {person['buys']} | SELL: {person['sells']}",
+        "Bitimlar:",
+    ]
+    for t in person["trades"][:15]:
+        lines.append(f"- {t['date']}: {t['action']} {t['ticker']} ~{format_compact_number(t['amount_mid'])}")
     return "\n".join(lines)
 
 
 def build_congress_excel_bytes(ranked: List[Dict[str, Any]], source: str) -> io.BytesIO:
     wb = Workbook()
     ws = wb.active
-    ws.title = "Congress Top 10"
+    ws.title = "Congress Top"
     ws.append(["Rank", "Politician", "Chamber", "Trades", "BUYs", "SELLs", "Est Volume USD", "Source"])
     for idx, p in enumerate(ranked, start=1):
         ws.append([idx, p["name"], p["chamber"], p["trade_count"], p["buys"], p["sells"], p["volume_mid"], source])
@@ -546,22 +658,22 @@ GUIDES = {
         'welcome': "Xush kelibsiz! Kerakli bolimni tanlang:",
         'guide': (
             "BOT YORIQNOMASI:\n"
-            "1. Chuqur Tahlil - aksiya nomini yozing.\n"
-            "2. AI Signal - bugungi grafik tahlillar arxivi.\n"
+            "1. Chuqur Tahlil - aksiya tickeri + sektor raqobati.\n"
+            "2. AI Signal - AI ozi tanlagan numeratsiyalangan signallar.\n"
             "3. Grafik Skaner - grafik skrinshotini yuboring.\n"
             "4. Moliyaviy Lugat - atama yozing.\n"
-            "5. Risk Menejment - TICKER BALANS FOIZ korinishida yozing.\n"
-            "6. Backtest - shart va muddat yozing.\n"
-            "7. SEC Rasmiy - ticker yozing 10-K, 10-Q, 8-K, Form 4.\n"
-            "8. Investorlar Portfeli - fond nomini yozing 13F va Excel.\n"
-            "9. Kongress Savdolari - AQSH Kongressi azolari savdolari va Top-10.\n"
-            "10. Bozor Xulosasi - kunlik bozor tizimi.\n"
-            "11. AI Yordam - erkin savol bering."
+            "5. Risk Menejment - TICKER BALANS FOIZ.\n"
+            "6. Backtest - shart va muddat.\n"
+            "7. SEC Rasmiy - 10-K, 10-Q, 8-K, Form 4 + Excel.\n"
+            "8. Investorlar Portfeli - 13F portfel va Excel.\n"
+            "9. Kongress Savdolari - 10 talik sahifalash va portfelga kirish.\n"
+            "10. Bozor Xulosasi - kunlik bozor xulosasi.\n"
+            "11. AI Yordam - erkin savol."
         ),
-        'deep_prompt': "Chuqur Tahlil: Tahlil qilmoqchi bolgan aksiya tickerini yozing.",
-        'sec_prompt': "SEC EDGAR: Ticker yozing masalan AAPL, NVDA.",
-        'portfolio_prompt': "Investor yoki fond nomini yozing masalan BlackRock, Vanguard, Berkshire. Excel olish uchun oxiriga excel deb yozing.",
-        'congress_prompt': "AQSH Kongressi savdolari tahlil qilinmoqda. Ishtirokchi ismini yoki top10 deb yozing.",
+        'deep_prompt': "Chuqur Tahlil: Aksiya tickerini yozing (masalan AAPL, NVDA, TSLA).",
+        'sec_prompt': "SEC EDGAR: Ticker yozing (hisobot + Excel chiqadi).",
+        'portfolio_prompt': "Investor yoki fond nomini yozing (masalan BlackRock, Vanguard, Berkshire).",
+        'congress_prompt': "Kongress savdolari yuklanmoqda...",
         'dict_prompt': "Moliyaviy lugat: Tushuntirish kerak bolgan korsatkich nomini yozing.",
         'risk_prompt': "Risk menejment: TICKER BALANS FOIZ korinishida yozing.",
         'backtest_prompt': "Backtest sorovi: Aksiya + Shart/Indikator + Vaqt oraligi",
@@ -569,24 +681,11 @@ GUIDES = {
     },
     'UZ_CYR': {
         'welcome': "Хуш келибсиз! Керакли бўлимни танланг:",
-        'guide': (
-            "БОТ ЙЎРИҚНОМАСИ:\n"
-            "1. Чуқур Таҳлил - акция тикерини ёзинг.\n"
-            "2. AI Signal - бугунги график таҳлиллар архиви.\n"
-            "3. График Сканер - график расмини юборинг.\n"
-            "4. Молиявий Луғат - атама ёзинг.\n"
-            "5. Риск Менежмент - TICKER БАЛАНС ФОИЗ.\n"
-            "6. Backtest - шарт ва муддат.\n"
-            "7. SEC Расмий - тикер ёзинг.\n"
-            "8. Инвесторлар Портфели - фонд номини ёзинг.\n"
-            "9. Конгресс Савдолари - Конгресс савдолари.\n"
-            "10. Бозор Хулосаси - кунлик бозор таҳлили.\n"
-            "11. AI Ёрдам - эркин савол беринг."
-        ),
+        'guide': "БОТ ЙЎРИҚНОМАСИ: 1-11 bo‘limlar bo‘yicha tahlil, SEC + Excel, 13F, Kongress 10 talik va AI Signal.",
         'deep_prompt': "Чуқур Таҳлил: Акция тикерини ёзинг.",
         'sec_prompt': "SEC EDGAR: Тикер ёзинг.",
         'portfolio_prompt': "Инвестор ёки фонд номини ёзинг.",
-        'congress_prompt': "Конгресс савдолари таҳлил қилинмоқда.",
+        'congress_prompt': "Конгресс савдолари юкланмоқда...",
         'dict_prompt': "Молиявий луғат: Кўрсаткич номини ёзинг.",
         'risk_prompt': "Риск менеджмент: TICKER БАЛАНС ФОИЗ.",
         'backtest_prompt': "Backtest сўрови: Акция + Шарт + Вақт оралиғи.",
@@ -594,34 +693,21 @@ GUIDES = {
     },
     'RU': {
         'welcome': "Добро пожаловать! Выберите раздел:",
-        'guide': (
-            "ИНСТРУКЦИЯ ПО БОТУ:\n"
-            "1. Глубокий Анализ - введите тикер акции.\n"
-            "2. AI Signal - архив сегодняшних анализов графиков.\n"
-            "3. График Сканнер - отправьте скриншот графика.\n"
-            "4. Финансовый Словарь - введите термин.\n"
-            "5. Риск Менежмент - TICKER БАЛАНС ПРОЦЕНТ.\n"
-            "6. Backtest - условие и период.\n"
-            "7. Официальный SEC - введите тикер.\n"
-            "8. Портфель Инвесторов - введите название фонда.\n"
-            "9. Торговля Конгресса - сделки политиков США.\n"
-            "10. Обзор Рынка - ежедневный обзор рынка.\n"
-            "11. AI Помощник - задайте вопрос."
-        ),
+        'guide': "ИНСТРУКЦИЯ ПО БОТУ: анализ, SEC + Excel, 13F, Конгресс (по 10) и ИИ Сигналы.",
         'deep_prompt': "Глубокий Анализ: Введите тикер акции.",
         'sec_prompt': "SEC EDGAR: Введите тикер.",
         'portfolio_prompt': "Введите название фонда или инвестора.",
-        'congress_prompt': "Торговля Конгресса анализируется.",
+        'congress_prompt': "Загрузка сделок Конгресса...",
         'dict_prompt': "Финансовый словарь: Введите название показателя.",
         'risk_prompt': "Риск менеджмент: Введите TICKER БАЛАНС ПРОЦЕНТ.",
         'backtest_prompt': "Запрос Backtest: Акция + Условие + Период.",
-        'ai_help': "AI Помощник: Напишите ваш вопрос по портфелю или рынку."
+        'ai_help': "AI Помощник: Напишите ваш вопрос."
     }
 }
 
 
-def send_safe(chat_id: int, text: str, reply_markup=None, reply_to: types.Message = None):
-    safe_text = append_glossary(text)
+def send_safe(chat_id: int, text: str, reply_markup=None, reply_to: Optional[types.Message] = None):
+    safe_text = clean_text(text)
     chunks = [safe_text[i:i + 3900] for i in range(0, len(safe_text), 3900)] or [""]
     last_msg = None
     for idx, chunk in enumerate(chunks):
@@ -637,7 +723,7 @@ def send_safe(chat_id: int, text: str, reply_markup=None, reply_to: types.Messag
     return last_msg
 
 
-def ask_gemini(prompt: str, system_instruction: str = None) -> str:
+def ask_gemini(prompt: str, system_instruction: Optional[str] = None) -> str:
     config = genai_types.GenerateContentConfig(system_instruction=system_instruction) if system_instruction else None
     response = client.models.generate_content(
         model=MODEL_NAME,
@@ -665,19 +751,18 @@ def get_keyboard(lang: str, mode: str = 'main', is_admin: bool = False, vip_acti
     markup.row(b[9], b[10], b[11])
     markup.row(b[12])
 
-    # Faqat ADMIN_ID ga ko'rinadi
     if is_admin:
         markup.row("👑 VIP Admin rejim")
 
     return markup
 
 
-TOP_SIGNAL_TICKERS = ["NVDA", "AAPL", "MSFT", "AMZN", "GOOGL", "META", "TSLA"]
+TOP_SIGNAL_TICKERS = ["NVDA", "AAPL", "MSFT", "AMZN", "GOOGL", "META", "TSLA", "AMD", "AVGO", "JPM"]
 
 
 def get_price_snapshot(ticker: str) -> str:
     try:
-        hist = yf.Ticker(ticker).history(period="1mo")
+        hist = yf.Ticker(ticker).history(period="5d")
         closes = hist['Close'].dropna() if not hist.empty else hist
         if closes.empty:
             return f"{ticker}: malumot topilmadi."
@@ -690,8 +775,55 @@ def get_price_snapshot(ticker: str) -> str:
         return f"{ticker}: narx olinmadi."
 
 
+def get_price_snapshots_parallel(tickers: List[str]) -> List[str]:
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return list(pool.map(get_price_snapshot, tickers))
+
+
+def build_autonomous_ai_signals(lang: str) -> str:
+    note = LANG_NOTES.get(lang, LANG_NOTES['UZ_LAT'])
+    snapshots = get_price_snapshots_parallel(TOP_SIGNAL_TICKERS)
+    prompt = (
+        f"{note}da javob bering.\n"
+        "Foydalanuvchi hech qanday P/E yoki Market Cap cheklovi qo‘ymadi. "
+        "O‘zingiz mustaqil tahlil qilib, quyidagi jonli narxlar asosida eng kuchli 4-5 ta aksiyani tanlang.\n"
+        "Har birini 1., 2., 3. ... qilib raqamlang va quyidagilarni ochiq yozing:\n"
+        "- Ticker va joriy dinamika\n"
+        "- Nima uchun aynan shu qarorga keldingiz (momentum, trend, sektor)\n"
+        "- Asosiy risk\n\n"
+        + "\n".join(snapshots)
+    )
+    return ask_gemini(
+        prompt,
+        system_instruction="Siz mustaqil bozor tahlilchisisiz. Qaror sababini aniq va raqamlangan holda yozing."
+    )
+
+
+def build_deep_analysis_with_peers(ticker: str, lang: str) -> str:
+    t = ticker.upper().strip()
+    note = LANG_NOTES.get(lang, LANG_NOTES['UZ_LAT'])
+    peers = COMPETITOR_PEERS.get(t, ["SPY", "QQQ"])
+    peer_snaps = get_price_snapshots_parallel([t] + peers[:4])
+    sec_ctx = ""
+    try:
+        sec_ctx = "\n\n" + fetch_sec_report(t)
+    except Exception:
+        pass
+
+    prompt = (
+        f"{note}da javob bering.\n"
+        "Raqobat tarmogi va narxlar:\n" + "\n".join(peer_snaps) +
+        f"{sec_ctx}\n\n"
+        "Quyidagilarni qisqa va aniq yozing:\n"
+        "1. Fundamental va texnik holat\n"
+        "2. Raqobat tarmogi: kimlar bilan raqobatlashadi, o‘z sektorida taxminiy o‘rni va ustunligi\n"
+        "3. Kimlar olyapti/sotyapti konteksti va asosiy risk"
+    )
+    return ask_gemini(prompt)
+
+
 def run_risk_calc(chat_id: int, lang: str, is_admin: bool, ticker: str, balance: float, risk_percent: float):
-    hist = yf.Ticker(ticker).history(period="1mo")
+    hist = yf.Ticker(ticker).history(period="5d")
     closes = hist['Close'].dropna() if not hist.empty else hist
     if closes.empty:
         send_safe(chat_id, f"{ticker} uchun narx topilmadi.", get_keyboard(lang, is_admin=is_admin))
@@ -713,15 +845,22 @@ def run_risk_calc(chat_id: int, lang: str, is_admin: bool, ticker: str, balance:
 
 
 def do_top_signals(message: types.Message, chat_id: int, lang: str, is_admin: bool):
-    wait_msg = bot.reply_to(message, "Top signallar tahlil qilinmoqda...", reply_markup=get_keyboard(lang, is_admin=is_admin))
-    snapshots = [get_price_snapshot(t) for t in TOP_SIGNAL_TICKERS]
+    now = time.monotonic()
+    cached = _TOP_CACHE.get(lang)
+    if cached and (now - cached[0]) < TOP_CACHE_TTL:
+        send_safe(chat_id, cached[1], get_keyboard(lang, is_admin=is_admin), reply_to=message)
+        return
+
+    wait_msg = bot.reply_to(message, "Top signallar parallel tahlil qilinmoqda...", reply_markup=get_keyboard(lang, is_admin=is_admin))
+    snapshots = get_price_snapshots_parallel(TOP_SIGNAL_TICKERS)
     current_day = time.strftime("%Y-%m-%d")
-    saved_signals = WEEKLY_SIGNALS.get(current_day, [])[-3:]
+    with _STATE_LOCK:
+        saved_signals = list(WEEKLY_SIGNALS.get(current_day, [])[-3:])
 
     note = LANG_NOTES.get(lang, LANG_NOTES['UZ_LAT'])
     prompt = (
         f"{note}da javob bering.\n"
-        "Quyidagi jonli narx malumotlari asosida eng etiborli 3-5 ta aksiyani ajrating:\n"
+        "Quyidagi jonli narx malumotlari asosida eng etiborli 3-5 ta aksiyani 1., 2., 3. qilib ajrating:\n"
         + "\n".join(snapshots)
     )
     if saved_signals:
@@ -733,7 +872,9 @@ def do_top_signals(message: types.Message, chat_id: int, lang: str, is_admin: bo
             bot.delete_message(chat_id, wait_msg.message_id)
         except Exception:
             pass
-        send_safe(chat_id, f"Top Signallar {current_day}\n\n{report}", get_keyboard(lang, is_admin=is_admin), reply_to=message)
+        final_text = f"Top Signallar {current_day}\n\n{report}"
+        _TOP_CACHE[lang] = (now, final_text)
+        send_safe(chat_id, final_text, get_keyboard(lang, is_admin=is_admin), reply_to=message)
     except Exception as e:
         logging.error(f"Top signallar xatosi: {e}")
         try:
@@ -743,16 +884,19 @@ def do_top_signals(message: types.Message, chat_id: int, lang: str, is_admin: bo
         send_safe(chat_id, "Top signallarni shakllantirishda xatolik yuz berdi.", get_keyboard(lang, is_admin=is_admin), reply_to=message)
 
 
-def do_congress(message: types.Message, chat_id: int, lang: str, is_admin: bool):
+def do_congress(message: types.Message, chat_id: int, lang: str, is_admin: bool, page: int = 0):
     global _LAST_CONGRESS_RANKED, _LAST_CONGRESS_SOURCE
-    USER_STATES[chat_id] = 'CONGRESS_LOOKUP'
+    with _STATE_LOCK:
+        USER_STATES[chat_id] = 'CONGRESS_LOOKUP'
+        USER_CONGRESS_PAGE[chat_id] = page
 
     trades, source = fetch_congress_trades_cached()
-    ranked = rank_top_congress_traders(trades, limit=10)
-    _LAST_CONGRESS_RANKED = ranked
-    _LAST_CONGRESS_SOURCE = source
+    ranked = rank_congress_traders(trades)
+    with _STATE_LOCK:
+        _LAST_CONGRESS_RANKED = ranked
+        _LAST_CONGRESS_SOURCE = source
 
-    send_safe(chat_id, format_congress_top(ranked, source), get_keyboard(lang, is_admin=is_admin), reply_to=message)
+    send_safe(chat_id, format_congress_page(ranked, source, page=page, page_size=10), get_keyboard(lang, is_admin=is_admin), reply_to=message)
 
 
 def do_market_review(message: types.Message, chat_id: int, lang: str, is_admin: bool):
@@ -763,19 +907,9 @@ def do_market_review(message: types.Message, chat_id: int, lang: str, is_admin: 
         return
 
     wait_msg = bot.reply_to(message, "Bozor xulosasi shakllantirilmoqda...", reply_markup=get_keyboard(lang, is_admin=is_admin))
-    indices = {"S&P 500": "^GSPC", "Nasdaq": "^IXIC", "Dow Jones": "^DJI", "VIX": "^VIX"}
-    market_str = ""
-    for name, ticker in indices.items():
-        try:
-            hist = yf.Ticker(ticker).history(period="5d")
-            closes = hist['Close'].dropna() if not hist.empty else hist
-            if not closes.empty:
-                curr = float(closes.iloc[-1])
-                prev = float(closes.iloc[-2]) if len(closes) > 1 else curr
-                chg = (curr - prev) / prev * 100 if prev else 0.0
-                market_str += f"- {name}: {curr:,.2f} ({chg:+.2f}%)\n"
-        except Exception:
-            pass
+    indices = [("S&P 500", "^GSPC"), ("Nasdaq", "^IXIC"), ("Dow Jones", "^DJI"), ("VIX", "^VIX")]
+    snaps = get_price_snapshots_parallel([t for _, t in indices])
+    market_str = "\n".join(f"- {name}: {snap}" for (name, _), snap in zip(indices, snaps))
 
     note = LANG_NOTES.get(lang, LANG_NOTES['UZ_LAT'])
     prompt = f"{note}da javob bering.\nQuyidagi indekslar asosida qisqa bozor xulosasi yozing:\n{market_str}"
@@ -785,7 +919,7 @@ def do_market_review(message: types.Message, chat_id: int, lang: str, is_admin: 
             bot.delete_message(chat_id, wait_msg.message_id)
         except Exception:
             pass
-        final_report = append_glossary(f"Bozor Xulosasi\n\n{report}")
+        final_report = f"Bozor Xulosasi\n\n{report}"
         _MARKET_CACHE[lang] = (now, final_report)
         send_safe(chat_id, final_report, get_keyboard(lang, is_admin=is_admin), reply_to=message)
     except Exception as e:
@@ -814,10 +948,11 @@ def run_flask():
 def check_reset_weekly_archive():
     current_weekday = time.strftime("%A")
     current_week = time.strftime("%Y-%W")
-    if current_weekday == "Monday" and STATIC_CACHE.get("last_reset") != current_week:
-        WEEKLY_SIGNALS.clear()
-        STATIC_CACHE["last_reset"] = current_week
-        logging.info("Haftalik signal arxivi tozalandi.")
+    with _STATE_LOCK:
+        if current_weekday == "Monday" and STATIC_CACHE.get("last_reset") != current_week:
+            WEEKLY_SIGNALS.clear()
+            STATIC_CACHE["last_reset"] = current_week
+            logging.info("Haftalik signal arxivi tozalandi.")
 
 
 # ---------- Bot handlerlari ----------
@@ -825,8 +960,10 @@ def check_reset_weekly_archive():
 @bot.message_handler(commands=['start'])
 def start(message: types.Message):
     chat_id = message.chat.id
-    USER_STATES[chat_id] = None
-    VIP_STATUS[chat_id] = False
+    with _STATE_LOCK:
+        USER_STATES[chat_id] = None
+        VIP_STATUS[chat_id] = False
+        USER_CONGRESS_PAGE[chat_id] = 0
     bot.send_message(chat_id, "Tilni tanlang / Тилни танланг / Выберите язык:", reply_markup=get_keyboard('', 'lang'))
 
 
@@ -834,9 +971,10 @@ def start(message: types.Message):
 def set_lang(message: types.Message):
     chat_id = message.chat.id
     lang = LANG_CHOICES.get(message.text, 'UZ_LAT')
-    USER_LANGUAGES[chat_id] = lang
-    USER_STATES[chat_id] = None
-    VIP_STATUS[chat_id] = False
+    with _STATE_LOCK:
+        USER_LANGUAGES[chat_id] = lang
+        USER_STATES[chat_id] = None
+        VIP_STATUS[chat_id] = False
     is_admin = is_admin_chat(chat_id)
     bot.send_message(chat_id, GUIDES[lang]['welcome'], reply_markup=get_keyboard(lang, is_admin=is_admin))
 
@@ -866,8 +1004,9 @@ def handle_photo(message: types.Message):
         )
         analysis_result = clean_text(response.text or "Tahlil matni qaytarilmadi.")
         current_day = time.strftime("%Y-%m-%d")
-        WEEKLY_SIGNALS.setdefault(current_day, []).append(analysis_result[:600])
-        USER_STATES[chat_id] = None
+        with _STATE_LOCK:
+            WEEKLY_SIGNALS.setdefault(current_day, []).append(analysis_result[:600])
+            USER_STATES[chat_id] = None
         try:
             bot.delete_message(chat_id, wait_msg.message_id)
         except Exception:
@@ -896,43 +1035,32 @@ def router(message: types.Message):
     if not text:
         return
 
-    # --- VIP boshqaruv tugmalari (faqat ADMIN_ID uchun) ---
+    # VIP tugmalar (faqat ADMIN_ID)
     if text == "👑 VIP Admin rejim":
         if is_admin:
-            VIP_STATUS[chat_id] = True
-            USER_STATES[chat_id] = None
-            send_safe(
-                chat_id,
-                "VIP Ustoz rejimi yoqildi. Savol bering yoki grafik rasmini yuboring.",
-                get_keyboard(lang, is_admin=True, vip_active=True)
-            )
+            with _STATE_LOCK:
+                VIP_STATUS[chat_id] = True
+                USER_STATES[chat_id] = None
+            send_safe(chat_id, "VIP Ustoz rejimi yoqildi. Savol bering yoki grafik rasmini yuboring.", get_keyboard(lang, is_admin=True, vip_active=True))
         else:
             send_safe(chat_id, "Bu bo‘lim faqat administrator uchun.", get_keyboard(lang, is_admin=False, vip_active=False))
         return
 
-    if text == "🔙 Oddiy rejimga qaytish":
-        if is_admin:
+    if text == "🔙 Oddiy rejimga qaytish" and is_admin:
+        with _STATE_LOCK:
             VIP_STATUS[chat_id] = False
             USER_STATES[chat_id] = None
-            send_safe(chat_id, "Oddiy rejimga qaytildi.", get_keyboard(lang, is_admin=True, vip_active=False))
+        send_safe(chat_id, "Oddiy rejimga qaytildi.", get_keyboard(lang, is_admin=True, vip_active=False))
         return
 
     if text == "💡 So‘rov yozish qoidasi" and is_admin:
-        send_safe(
-            chat_id,
-            "Aniq sorov formulasi: Aksiya/Ticker + Shart yoki korsatkich + Vaqt oraligi",
-            get_keyboard(lang, is_admin=True, vip_active=is_vip)
-        )
+        send_safe(chat_id, "Aniq sorov formulasi: Aksiya/Ticker + Shart yoki korsatkich + Vaqt oraligi", get_keyboard(lang, is_admin=True, vip_active=is_vip))
         return
 
-    # --- VIP rejim: erkin savol (faqat ADMIN_ID uchun) ---
     if is_vip:
         wait_msg = bot.send_message(chat_id, "VIP Ustoz javob tayyorlamoqda...")
         try:
-            ans = ask_gemini(
-                f"{note}da javob bering.\n{text}",
-                system_instruction="Siz shaxsiy VIP ustozisiz. Javobni aniq va amaliy bering."
-            )
+            ans = ask_gemini(f"{note}da javob bering.\n{text}", system_instruction="Siz shaxsiy VIP ustozisiz.")
             try:
                 bot.delete_message(chat_id, wait_msg.message_id)
             except Exception:
@@ -947,94 +1075,105 @@ def router(message: types.Message):
             send_safe(chat_id, "VIP rejimda javob olishda xatolik yuz berdi.", get_keyboard(lang, is_admin=True, vip_active=True))
         return
 
-    # --- Asosiy menyu tugmalari ---
+    # Asosiy menyu tugmalari
     action = BUTTON_ACTIONS.get(text)
     if action:
-        if action == 'deep':
-            USER_STATES[chat_id] = 'DEEP_ANALYSIS'
-            send_safe(chat_id, GUIDES[lang]['deep_prompt'], get_keyboard(lang, is_admin=is_admin))
-        elif action == 'ai_signal':
-            USER_STATES[chat_id] = None
-            current_day = time.strftime("%Y-%m-%d")
-            signals = WEEKLY_SIGNALS.get(current_day, [])
-            report = (
-                "Bugun uchun hali grafik signallari qayd etilmadi."
-                if not signals
-                else f"{current_day} signallar arxivi:\n\n" + "\n\n---\n\n".join(signals[-3:])
-            )
-            send_safe(chat_id, report, get_keyboard(lang, is_admin=is_admin))
-        elif action == 'chart_scan':
-            USER_STATES[chat_id] = 'CHART_SCAN'
-            send_safe(chat_id, "Iltimos, tahlil qilinadigan aksiya grafigi rasmini yuboring.", get_keyboard(lang, is_admin=is_admin))
-        elif action == 'dict':
-            USER_STATES[chat_id] = 'DICT'
-            send_safe(chat_id, GUIDES[lang]['dict_prompt'], get_keyboard(lang, is_admin=is_admin))
-        elif action == 'risk':
-            USER_STATES[chat_id] = 'RISK'
-            send_safe(chat_id, GUIDES[lang]['risk_prompt'], get_keyboard(lang, is_admin=is_admin))
-        elif action == 'backtest':
-            USER_STATES[chat_id] = 'BACKTEST'
-            send_safe(chat_id, GUIDES[lang]['backtest_prompt'], get_keyboard(lang, is_admin=is_admin))
-        elif action == 'ai_help':
-            USER_STATES[chat_id] = 'AI_HELP'
-            send_safe(chat_id, GUIDES[lang]['ai_help'], get_keyboard(lang, is_admin=is_admin))
+        with _STATE_LOCK:
+            if action in ('ai_signal', 'guide', 'top', 'market'):
+                USER_STATES[chat_id] = None
+            elif action == 'deep':
+                USER_STATES[chat_id] = 'DEEP_ANALYSIS'
+            elif action == 'chart_scan':
+                USER_STATES[chat_id] = 'CHART_SCAN'
+            elif action == 'dict':
+                USER_STATES[chat_id] = 'DICT'
+            elif action == 'risk':
+                USER_STATES[chat_id] = 'RISK'
+            elif action == 'backtest':
+                USER_STATES[chat_id] = 'BACKTEST'
+            elif action == 'ai_help':
+                USER_STATES[chat_id] = 'AI_HELP'
+            elif action == 'sec':
+                USER_STATES[chat_id] = 'SEC_LOOKUP'
+            elif action == 'portfolio':
+                USER_STATES[chat_id] = 'PORTFOLIO_LOOKUP'
+
+        if action == 'ai_signal':
+            wait_msg = bot.reply_to(message, "AI mustaqil signallarni tayyorlamoqda...")
+            try:
+                sig = build_autonomous_ai_signals(lang)
+                current_day = time.strftime("%Y-%m-%d")
+                with _STATE_LOCK:
+                    WEEKLY_SIGNALS.setdefault(current_day, []).append(sig[:600])
+                try:
+                    bot.delete_message(chat_id, wait_msg.message_id)
+                except Exception:
+                    pass
+                send_safe(chat_id, f"AI Signallar ({current_day})\n\n{sig}", get_keyboard(lang, is_admin=is_admin), reply_to=message)
+            except Exception as e:
+                logging.error(f"AI signal xatosi: {e}")
+                send_safe(chat_id, "AI signal yaratishda xatolik yuz berdi.", get_keyboard(lang, is_admin=is_admin))
         elif action == 'guide':
-            USER_STATES[chat_id] = None
             send_safe(chat_id, GUIDES[lang]['guide'], get_keyboard(lang, is_admin=is_admin))
-        elif action == 'sec':
-            USER_STATES[chat_id] = 'SEC_LOOKUP'
-            send_safe(chat_id, GUIDES[lang]['sec_prompt'], get_keyboard(lang, is_admin=is_admin), reply_to=message)
         elif action == 'top':
-            USER_STATES[chat_id] = None
             do_top_signals(message, chat_id, lang, is_admin)
-        elif action == 'portfolio':
-            USER_STATES[chat_id] = 'PORTFOLIO_LOOKUP'
-            send_safe(chat_id, GUIDES[lang]['portfolio_prompt'], get_keyboard(lang, is_admin=is_admin), reply_to=message)
         elif action == 'congress':
-            do_congress(message, chat_id, lang, is_admin)
+            do_congress(message, chat_id, lang, is_admin, page=0)
         elif action == 'market':
-            USER_STATES[chat_id] = None
             do_market_review(message, chat_id, lang, is_admin)
+        else:
+            prompt_map = {
+                'deep': 'deep_prompt',
+                'chart_scan': 'Iltimos, tahlil qilinadigan aksiya grafigi rasmini yuboring.',
+                'dict': 'dict_prompt',
+                'risk': 'risk_prompt',
+                'backtest': 'backtest_prompt',
+                'ai_help': 'ai_help',
+                'sec': 'sec_prompt',
+                'portfolio': 'portfolio_prompt',
+            }
+            val = prompt_map[action]
+            msg_text = GUIDES[lang][val] if val in GUIDES[lang] else val
+            send_safe(chat_id, msg_text, get_keyboard(lang, is_admin=is_admin), reply_to=message)
         return
 
     state = USER_STATES.get(chat_id)
 
+    # Kongress Excel
     if ("CONGRESS EXCEL" in upper or "KONGRESS EXCEL" in upper) and state in (None, 'CONGRESS_LOOKUP'):
         trades, source = fetch_congress_trades_cached()
-        ranked = _LAST_CONGRESS_RANKED or rank_top_congress_traders(trades, limit=10)
-        src = _LAST_CONGRESS_SOURCE or source
-        buf = build_congress_excel_bytes(ranked, src)
-        bot.send_document(chat_id, buf, visible_file_name="congress_top10.xlsx", caption=clean_text(f"Kongress Top 10 Excel manba {src}"))
-        USER_STATES[chat_id] = None
+        ranked = _LAST_CONGRESS_RANKED or rank_congress_traders(trades)
+        buf = build_congress_excel_bytes(ranked, source)
+        bot.send_document(chat_id, buf, visible_file_name="congress_top.xlsx", caption=clean_text(f"Kongress Excel ({source})"))
+        with _STATE_LOCK:
+            USER_STATES[chat_id] = None
         return
 
+    # 13F Excel
     if ("EXCEL" in upper or "13F" in upper) and state is None:
         fund_key = resolve_investor_key(upper) or "BLACKROCK"
         excel_res = build_13f_excel_bytes(fund_key)
         if excel_res:
             fname, buf = excel_res
-            bot.send_document(chat_id, buf, visible_file_name=fname, caption=clean_text(f"{fund_key} 13F Excel hisoboti"))
-        USER_STATES[chat_id] = None
+            bot.send_document(chat_id, buf, visible_file_name=fname, caption=clean_text(f"{fund_key} 13F Excel"))
         return
 
+    # Risk hisoblash
     risk_match = re.match(r"^([A-Za-z][A-Za-z.\-]{0,9})\s+(\d+(?:[.,]\d+)?)\s+(\d+(?:[.,]\d+)?)$", text)
     if risk_match and state in (None, 'RISK'):
         ticker = risk_match.group(1).upper()
         balance = float(risk_match.group(2).replace(',', '.'))
         risk_percent = float(risk_match.group(3).replace(',', '.'))
         if balance <= 0 or not (0 < risk_percent <= 100):
-            send_safe(chat_id, "Balans 0 dan katta, foiz 0 dan 100 gacha bolishi kerak. Masalan: AAPL 10000 2", get_keyboard(lang, is_admin=is_admin))
+            send_safe(chat_id, "Balans 0 dan katta, foiz 0 dan 100 gacha bolishi kerak.", get_keyboard(lang, is_admin=is_admin))
             return
-        try:
-            run_risk_calc(chat_id, lang, is_admin, ticker, balance, risk_percent)
-        except Exception as e:
-            logging.error(f"Risk hisoblash xatosi: {e}")
-            send_safe(chat_id, f"{ticker} uchun risk hisoblab bolmadi. Ticker togrimi tekshiring.", get_keyboard(lang, is_admin=is_admin))
-        USER_STATES[chat_id] = None
+        run_risk_calc(chat_id, lang, is_admin, ticker, balance, risk_percent)
+        with _STATE_LOCK:
+            USER_STATES[chat_id] = None
         return
 
     if state == 'RISK':
-        send_safe(chat_id, "Format xato. TICKER BALANS FOIZ korinishida yozing. Masalan: AAPL 10000 2", get_keyboard(lang, is_admin=is_admin))
+        send_safe(chat_id, "Format: TICKER BALANS FOIZ (masalan: AAPL 10000 2).", get_keyboard(lang, is_admin=is_admin))
         return
 
     if state == 'CHART_SCAN':
@@ -1045,49 +1184,83 @@ def router(message: types.Message):
 
     try:
         if state == 'SEC_LOOKUP':
-            ans = fetch_sec_report(text)
+            ticker = re.split(r"\s+", upper)[0][:10]
+            ans = fetch_sec_report(ticker)
+            excel_res = build_sec_excel_bytes(ticker)
+            if excel_res:
+                fname, buf = excel_res
+                bot.send_document(chat_id, buf, visible_file_name=fname, caption=clean_text(f"{ticker} SEC Excel"))
+            with _STATE_LOCK:
+                USER_STATES[chat_id] = None
+
         elif state == 'PORTFOLIO_LOOKUP':
             fund_key = resolve_investor_key(upper)
+            holdings_txt = ""
             if fund_key:
+                holdings_txt = format_investor_holdings_text(fund_key)
                 excel_res = build_13f_excel_bytes(fund_key)
                 if excel_res:
                     fname, buf = excel_res
                     bot.send_document(chat_id, buf, visible_file_name=fname, caption=clean_text(f"{fund_key} 13F Excel"))
             sec_13f = fetch_13f_filings(text)
-            prompt = f"{note}da javob bering.\nInvestor/fond: {text}\n{sec_13f}\nStrategiya, asosiy yonalishlar va risklarni qisqa yozing."
+            prompt = (
+                f"{note}da javob bering.\nInvestor/fond: {text}\n"
+                f"{holdings_txt}\n{sec_13f}\nStrategiya, asosiy pozitsiyalar va risklarni qisqa yozing."
+            )
             ans = ask_gemini(prompt)
+            with _STATE_LOCK:
+                USER_STATES[chat_id] = None
+
         elif state == 'CONGRESS_LOOKUP':
             trades, source = fetch_congress_trades_cached()
-            ranked = rank_top_congress_traders(trades, limit=10)
-            if upper.replace(" ", "") in ("TOP10", "TOP-10"):
-                ans = format_congress_top(ranked, source)
+            ranked = rank_congress_traders(trades)
+            page = USER_CONGRESS_PAGE.get(chat_id, 0)
+            cmd = upper.replace(" ", "")
+            if cmd in ("NEXT", "KEYINGI"):
+                page += 1
+                with _STATE_LOCK:
+                    USER_CONGRESS_PAGE[chat_id] = page
+                ans = format_congress_page(ranked, source, page=page, page_size=10)
+            elif cmd in ("PREV", "OLDINGI"):
+                page = max(0, page - 1)
+                with _STATE_LOCK:
+                    USER_CONGRESS_PAGE[chat_id] = page
+                ans = format_congress_page(ranked, source, page=page, page_size=10)
+            elif cmd.isdigit():
+                idx = int(cmd) - 1
+                page_items = ranked[page * 10:(page + 1) * 10]
+                if 0 <= idx < len(page_items):
+                    ans = format_congress_portfolio(page_items[idx], source)
+                else:
+                    ans = format_congress_page(ranked, source, page=page, page_size=10)
             else:
                 matched = [p for p in ranked if upper in p["name"].upper()]
                 if matched:
-                    p = matched[0]
-                    lines = [f"{p['name']} ({p['chamber']}) - {p['trade_count']} bitim, manba {source}:"]
-                    for t in p["trades"][:8]:
-                        lines.append(f"- {t['date']}: {t['action']} {t['ticker']} ~{format_compact_number(t['amount_mid'])}")
-                    ans = "\n".join(lines)
+                    ans = format_congress_portfolio(matched[0], source)
                 else:
-                    ans = ask_gemini(f"{note}da javob bering.\nAQSH Kongressi azolarining songgi 1 oydagi aksiya savdolari umumiy tahlili.")
+                    ans = format_congress_page(ranked, source, page=page, page_size=10)
+
         elif state == 'DICT':
             ans = ask_gemini(f"{note}da javob bering.\nMoliyaviy atamani oddiy tushuntiring, formula va misol keltiring: {text}")
+            with _STATE_LOCK:
+                USER_STATES[chat_id] = None
+
         elif state == 'BACKTEST':
             ans = ask_gemini(f"{note}da javob bering.\nQuyidagi backtest sorovini tahlil qiling: {text}")
+            with _STATE_LOCK:
+                USER_STATES[chat_id] = None
+
         elif state == 'DEEP_ANALYSIS' or (state is None and len(text) <= 8 and text.isalpha()):
             ticker = re.split(r"\s+", upper)[0][:10]
-            snap = get_price_snapshot(ticker)
-            sec_ctx = ""
-            try:
-                sec_ctx = "\n\n" + fetch_sec_report(ticker)
-            except Exception:
-                pass
-            ans = ask_gemini(f"{note}da javob bering.\n{snap}{sec_ctx}\nShu aksiya boyicha qisqa fundamental va texnik tahlil yozing.")
+            ans = build_deep_analysis_with_peers(ticker, lang)
+            with _STATE_LOCK:
+                USER_STATES[chat_id] = None
+
         else:
             ans = ask_gemini(f"{note}da javob bering.\n{text}")
+            with _STATE_LOCK:
+                USER_STATES[chat_id] = None
 
-        USER_STATES[chat_id] = None
         try:
             bot.delete_message(chat_id, wait_msg.message_id)
         except Exception:
@@ -1109,7 +1282,7 @@ def unsupported_content(message: types.Message):
     is_admin = is_admin_chat(chat_id)
     send_safe(
         chat_id,
-        "Men hozircha faqat matn va grafik rasmni qabul qilaman. Tugmalardan foydalaning yoki savolni matnda yozing.",
+        "Men hozircha faqat matn va grafik rasmni qabul qilaman.",
         get_keyboard(lang, is_admin=is_admin, vip_active=(is_admin and VIP_STATUS.get(chat_id, False)))
     )
 
@@ -1117,7 +1290,7 @@ def unsupported_content(message: types.Message):
 def send_morning_digest():
     prompt = "Bugungi kun uchun makroiqtisodiy holat, bozor kayfiyati va risk ogohlantirishini qisqa yozing."
     try:
-        digest_text = append_glossary(f"Ertalabki Bozor Dayjesti\n\n{ask_gemini(prompt)}")
+        digest_text = clean_text(f"Ertalabki Bozor Dayjesti\n\n{ask_gemini(prompt)}")
         if CHANNEL_ID and CHANNEL_ID != "@your_channel":
             target_channel: Any = int(CHANNEL_ID) if re.fullmatch(r"-?\d+", CHANNEL_ID) else CHANNEL_ID
             for i in range(0, len(digest_text), 3900):
