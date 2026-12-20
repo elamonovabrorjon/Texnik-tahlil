@@ -1,4 +1,4 @@
-pyTelegramBotAPI
+python-telegram-bot
 flask
 yfinance
 pandas
