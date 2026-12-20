@@ -1,10 +1,10 @@
 import asyncio
+import datetime as dt
 import html
 import logging
 import os
 import re
-from datetime import time
-from typing import Any
+from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -14,13 +14,11 @@ from telegram import Update
 from telegram.constants import ParseMode
 from telegram.ext import (
     Application,
+    ApplicationBuilder,
     CommandHandler,
     ContextTypes,
 )
 
-# ---------------------------------------------------------------------------
-# Configuration &amp; Security
-# ---------------------------------------------------------------------------
 load_dotenv()
 
 logging.basicConfig(
@@ -29,313 +27,491 @@ logging.basicConfig(
 )
 logger = logging.getLogger("finance_bot")
 
-def _require_env(name: str) -> str:
 
+def _require_env(name: str) -> str:
     value = os.getenv(name, "").strip()
     if not value:
         raise RuntimeError(f"Missing required environment variable: {name}")
     return value
+
 
 TELEGRAM_BOT_TOKEN = _require_env("TELEGRAM_BOT_TOKEN")
 FMP_API_KEY = _require_env("FMP_API_KEY")
 GEMINI_API_KEY = _require_env("GEMINI_API_KEY")
 TELEGRAM_CHANNEL_ID = _require_env("TELEGRAM_CHANNEL_ID")
 
-TIMEZONE = ZoneInfo(os.getenv("TIMEZONE", "Asia/Samarkand"))
+TIMEZONE_NAME = os.getenv("TIMEZONE", "Asia/Tashkent").strip()
+TZ = ZoneInfo(TIMEZONE_NAME)
 BROADCAST_HOUR = int(os.getenv("BROADCAST_HOUR", "8"))
 BROADCAST_MINUTE = int(os.getenv("BROADCAST_MINUTE", "0"))
 SIGNALS_BROADCAST_HOUR = int(os.getenv("SIGNALS_BROADCAST_HOUR", "9"))
 SIGNALS_BROADCAST_MINUTE = int(os.getenv("SIGNALS_BROADCAST_MINUTE", "30"))
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
 
 _raw_allowed = os.getenv("ALLOWED_USER_IDS", "").strip()
-ALLOWED_USER_IDS: set[int] = (
-    {int(uid.strip()) for uid in _raw_allowed.split(",") if uid.strip().isdigit()}
-    if _raw_allowed
-    else set()
-)
+ALLOWED_USER_IDS: set[int] = {
+    int(uid.strip()) for uid in _raw_allowed.split(",") if uid.strip().isdigit()
+}
 
 FMP_BASE = "https://financialmodelingprep.com/api/v3"
-TICKER_RE = re.compile(r"^[A-Z]{1,6}(?:\.[A-Z]{1,2})?$")
+FMP_V4_BASE = "https://financialmodelingprep.com/api/v4"
+TICKER_RE = re.compile(r"^[A-Z0-9.\-]{1,10}$")
 CIK_RE = re.compile(r"^\d{1,10}$")
+DEFAULT_BERKSHIRE_CIK = "0001067983"
+MAX_TELEGRAM_LEN = 4000
 
 gemini_client = genai.Client(api_key=GEMINI_API_KEY)
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-def is_authorized(update: Update) -&gt; bool:
+
+def is_authorized(update: Update) -> bool:
     if not ALLOWED_USER_IDS:
         return True
     user = update.effective_user
-    return bool(user and user.id in ALLOWED_USER_IDS)
+    return user is not None and user.id in ALLOWED_USER_IDS
 
-def chunk_text(text: str, limit: int = 4000) -&gt; list[str]:
-    if len(text) &lt;= limit:
+
+def sanitize_ticker(raw: str) -> Optional[str]:
+    ticker = raw.strip().upper()
+    return ticker if TICKER_RE.fullmatch(ticker) else None
+
+
+def sanitize_cik(raw: str) -> Optional[str]:
+    raw_clean = raw.strip()
+    if not raw_clean or not CIK_RE.fullmatch(raw_clean):
+        return None
+    return raw_clean.zfill(10)
+
+
+def chunk_text(text: str, limit: int = MAX_TELEGRAM_LEN) -> list[str]:
+    if len(text) <= limit:
         return [text]
     chunks: list[str] = []
-    while text:
-        if len(text) &lt;= limit:
-            chunks.append(text)
-            break
-        split_at = text.rfind("\n", 0, limit)
-        if split_at == -1:
-            split_at = limit
-        chunks.append(text[:split_at])
-        text = text[split_at:].lstrip("\n")
+    current = ""
+    for line in text.splitlines(keepends=True):
+        if len(current) + len(line) > limit:
+            if current:
+                chunks.append(current.rstrip())
+                current = ""
+            while len(line) > limit:
+                chunks.append(line[:limit])
+                line = line[limit:]
+        current += line
+    if current.strip():
+        chunks.append(current.rstrip())
     return chunks
 
-async def send_safe_html(target, text: str) -&gt; None:
-    for chunk in chunk_text(text, 4000):
-        await target.reply_text(chunk, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
 
-async def fmp_get(client: httpx.AsyncClient, path: str, params: dict[str, Any] | None = None) -&gt; Any:
+async def send_safe_html(
+    target_chat_id: int | str,
+    text: str,
+    context: ContextTypes.DEFAULT_TYPE,
+) -> None:
+    for part in chunk_text(text):
+        await context.bot.send_message(
+            chat_id=target_chat_id,
+            text=part,
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
+
+
+async def fmp_get(
+    path: str,
+    params: Optional[dict[str, Any]] = None,
+    *,
+    v4: bool = False,
+) -> Any:
+    base = FMP_V4_BASE if v4 else FMP_BASE
     query = dict(params or {})
     query["apikey"] = FMP_API_KEY
-    resp = await client.get(f"{FMP_BASE}{path}", params=query, timeout=20.0)
-    resp.raise_for_status()
-    return resp.json()
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        resp = await client.get(f"{base}/{path.lstrip('/')}", params=query)
+        resp.raise_for_status()
+        return resp.json()
 
-async def ask_gemini(prompt: str) -&gt; str:
-    response = await asyncio.to_thread(
-        gemini_client.models.generate_content,
-        model=GEMINI_MODEL,
-        contents=prompt,
-    )
-    return (response.text or "No analysis generated.").strip()
 
-# ---------------------------------------------------------------------------
-# AI Signal Screening Strategy (/signals)
-# ---------------------------------------------------------------------------
-def _pct_change(new_val: float, old_val: float) -&gt; float:
+async def ask_gemini(prompt: str) -> str:
+    def _call() -> str:
+        response = gemini_client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=prompt,
+        )
+        return (response.text or "Tahlil yaratilmadi.").strip()
+
+    return await asyncio.to_thread(_call)
+
+
+def _pct_change(new_val: float, old_val: float) -> float:
     if old_val == 0:
         return 0.0
     return ((new_val - old_val) / old_val) * 100.0
 
-async def _fetch_historical_closes(
-    client: httpx.AsyncClient, symbol: str, days: int = 30
-) -&gt; list[dict[str, Any]]:
-    data = await fmp_get(client, f"/historical-price-full/{symbol}", {"timeseries": days})
+
+async def _fetch_historical_closes(symbol: str, days: int = 30) -> list[dict[str, Any]]:
+    data = await fmp_get(f"historical-price-full/{symbol}", {"timeseries": days})
     if isinstance(data, dict):
         hist = data.get("historical") or []
         return hist if isinstance(hist, list) else []
     return []
+
+
+async def build_morning_briefing() -> str:
+    indices, sectors, news = await asyncio.gather(
+        fmp_get("quote/^GSPC,^IXIC,^DJI"),
+        fmp_get("sector-performance"),
+        fmp_get("stock_news", {"limit": 8}),
+        return_exceptions=True,
+    )
+    prompt = (
+        "Uzbek tilida qisqa va aniq tonggi bozor sharhi yoz. "
+        "1. Asosiy indekslar\n2. Kuchli va kuchsiz sektorlar\n"
+        "3. Muhim yangiliklar\n4. Qisqa xavf/kuzatuv eslatmasi\n\n"
+        f"Sana: {dt.datetime.now(TZ).strftime('%Y-%m-%d %H:%M %Z')}\n"
+        f"Indekslar: {indices}\n"
+        f"Sektorlar: {sectors}\n"
+        f"Yangiliklar: {news}"
+    )
+    return await ask_gemini(prompt)
+
+
+async def build_market_summary() -> str:
+    indices, gainers, losers, actives = await asyncio.gather(
+        fmp_get("quote/^GSPC,^IXIC,^DJI,^VIX"),
+        fmp_get("stock_market/gainers"),
+        fmp_get("stock_market/losers"),
+        fmp_get("stock_market/actives"),
+        return_exceptions=True,
+    )
+    prompt = (
+        "Uzbek tilida AQSh fond bozori holatini qisqa sharhla: "
+        "indekslar, VIX, eng ko'p o'sgan/tushgan aksiyalar va xulosa.\n\n"
+        f"Indekslar: {indices}\n"
+        f"Gainers: {gainers[:5] if isinstance(gainers, list) else gainers}\n"
+        f"Losers: {losers[:5] if isinstance(losers, list) else losers}\n"
+        f"Actives: {actives[:5] if isinstance(actives, list) else actives}"
+    )
+    return await ask_gemini(prompt)
+
+
+async def build_portfolio_summary(cik: str) -> str:
+    holdings = await fmp_get(f"form-thirteen/{cik}", {"limit": 10})
+    if not isinstance(holdings, list) or not holdings:
+        return f"CIK {cik} uchun 13F ma'lumot topilmadi."
+    prompt = (
+        f"Uzbek tilida CIK {cik} bo'yicha top 13F institutsional pozitsiyalarni tahlil qil:\n\n"
+        f"{holdings[:10]}"
+    )
+    return await ask_gemini(prompt)
+
+
+async def build_congress_trades(ticker: Optional[str] = None) -> str:
+    params: dict[str, Any] = {"limit": 10}
+    if ticker:
+        params["symbol"] = ticker
+    senate, house = await asyncio.gather(
+        fmp_get("senate-trading", params, v4=True),
+        fmp_get("house-disclosure", params, v4=True),
+        return_exceptions=True,
+    )
+    prompt = (
+        "Uzbek tilida AQSh Kongressi (Senat va Vakillar palatasi) savdolarini qisqa umumlashtir. "
+        "Moliyaviy maslahat berma.\n\n"
+        f"Ticker: {ticker or 'Barchasi'}\n"
+        f"Senate: {senate[:8] if isinstance(senate, list) else senate}\n"
+        f"House: {house[:8] if isinstance(house, list) else house}"
+    )
+    return await ask_gemini(prompt)
+
+
+async def build_stock_analysis(ticker: str) -> str:
+    quote, profile = await asyncio.gather(
+        fmp_get(f"quote/{ticker}"),
+        fmp_get(f"profile/{ticker}"),
+        return_exceptions=True,
+    )
+    if not quote:
+        return f"{ticker} uchun kotirovka topilmadi."
+    prompt = (
+        f"Uzbek tilida {ticker} aksiyasini tahlil qil: biznes, narx/ko'rsatkichlar, "
+        "kuchli tomonlar, risklar. Oxirida moliyaviy maslahat emasligi yozilsin.\n\n"
+        f"Quote: {quote}\nProfile: {profile}"
+    )
+    return await ask_gemini(prompt)
+
 
 async def screen_signals(
     min_volume_spike: float = 1.5,
     min_rel_strength: float = 2.0,
     max_candidates: int = 25,
     top_n: int = 5,
-) -&gt; list[dict[str, Any]]:
-    """Screen stocks for volume spikes, relative strength vs SPY, and price momentum."""
-    async with httpx.AsyncClient() as client:
-        # 1. Fetch benchmark (SPY) 20-day return &amp; candidate pool in parallel
-        spy_hist, actives, gainers = await asyncio.gather(
-            _fetch_historical_closes(client, "SPY", 30),
-            fmp_get(client, "/stock_market/actives"),
-            fmp_get(client, "/stock_market/gainers"),
-            return_exceptions=True,
-        )
+) -> list[dict[str, Any]]:
+    spy_hist, actives, gainers = await asyncio.gather(
+        _fetch_historical_closes("SPY", 30),
+        fmp_get("stock_market/actives"),
+        fmp_get("stock_market/gainers"),
+        return_exceptions=True,
+    )
 
-        spy_ret_20d = 0.0
-        if isinstance(spy_hist, list) and len(spy_hist) &gt;= 21:
-            spy_ret_20d = _pct_change(float(spy_hist[0]["close"]), float(spy_hist[20]["close"]))
+    spy_ret_20d = 0.0
+    if isinstance(spy_hist, list) and len(spy_hist) >= 21:
+        spy_ret_20d = _pct_change(float(spy_hist[0]["close"]), float(spy_hist[20]["close"]))
 
-        symbols: list[str] = []
-        seen: set[str] = set()
-        for src in (actives, gainers):
-            if isinstance(src, list):
-                for item in src:
-                    sym = str(item.get("symbol", "")).upper().strip()
-                    if sym and TICKER_RE.match(sym) and sym not in seen and sym != "SPY":
-                        seen.add(sym)
-                        symbols.append(sym)
-                        if len(symbols) &gt;= max_candidates:
-                            break
-            if len(symbols) &gt;= max_candidates:
-                break
+    symbols: list[str] = []
+    seen: set[str] = set()
+    for src in (actives, gainers):
+        if isinstance(src, list):
+            for item in src:
+                sym = str(item.get("symbol", "")).upper().strip()
+                if sym and TICKER_RE.match(sym) and sym not in seen and sym != "SPY":
+                    seen.add(sym)
+                    symbols.append(sym)
+                    if len(symbols) >= max_candidates:
+                        break
+        if len(symbols) >= max_candidates:
+            break
 
-        if not symbols:
-            return []
+    if not symbols:
+        return []
 
-        # 2. Fetch quotes for all candidate symbols in one batch call
-        quotes_raw = await fmp_get(client, f"/quote/{','.join(symbols)}")
-        quotes: dict[str, dict[str, Any]] = {}
-        if isinstance(quotes_raw, list):
-            for q in quotes_raw:
-                sym = str(q.get("symbol", "")).upper()
-                if sym:
-                    quotes[sym] = q
+    quotes_raw = await fmp_get(f"quote/{','.join(symbols)}")
+    quotes: dict[str, dict[str, Any]] = {}
+    if isinstance(quotes_raw, list):
+        for q in quotes_raw:
+            sym = str(q.get("symbol", "")).upper()
+            if sym:
+                quotes[sym] = q
 
-        # 3. Analyze historical price &amp; volume for each candidate
-        qualifying: list[dict[str, Any]] = []
-        sem = asyncio.Semaphore(5)
+    qualifying: list[dict[str, Any]] = []
+    sem = asyncio.Semaphore(5)
 
-        async def _evaluate(sym: str) -&gt; None:
-            q = quotes.get(sym)
-            if not q:
+    async def _evaluate(sym: str) -> None:
+        q = quotes.get(sym)
+        if not q:
+            return
+        price = float(q.get("price") or 0)
+        if price < 5.0:
+            return
+        async with sem:
+            try:
+                hist = await _fetch_historical_closes(sym, 30)
+            except Exception:
                 return
-            price = float(q.get("price") or 0)
-            if price &lt; 5.0:  # filter out penny stocks
-                return
-            async with sem:
-                try:
-                    hist = await _fetch_historical_closes(client, sym, 30)
-                except Exception:
-                    return
-            if len(hist) &lt; 21:
-                return
+        if len(hist) < 21:
+            return
 
-            closes = [float(d["close"]) for d in hist[:21]]
-            volumes = [float(d.get("volume") or 0) for d in hist[:21]]
-            avg_vol_20 = sum(volumes[1:21]) / 20.0
-            cur_vol = float(q.get("volume") or volumes[0])
-            vol_spike = (cur_vol / avg_vol_20) if avg_vol_20 &gt; 0 else 0.0
+        closes = [float(d["close"]) for d in hist[:21]]
+        volumes = [float(d.get("volume") or 0) for d in hist[:21]]
+        avg_vol_20 = sum(volumes[1:21]) / 20.0
+        cur_vol = float(q.get("volume") or volumes[0])
+        vol_spike = (cur_vol / avg_vol_20) if avg_vol_20 > 0 else 0.0
 
-            ret_5d = _pct_change(closes[0], closes[5])
-            ret_10d = _pct_change(closes[0], closes[10])
-            ret_20d = _pct_change(closes[0], closes[20])
-            sma_20 = sum(closes[:20]) / 20.0
-            rel_strength = ret_20d - spy_ret_20d
+        ret_5d = _pct_change(closes[0], closes[5])
+        ret_10d = _pct_change(closes[0], closes[10])
+        ret_20d = _pct_change(closes[0], closes[20])
+        sma_20 = sum(closes[:20]) / 20.0
+        rel_strength = ret_20d - spy_ret_20d
 
-            # Strategy filters
-            above_sma20 = price &gt; sma_20
-            has_momentum = above_sma20 and (ret_5d &gt; 0 or ret_10d &gt; 2.0)
-            if vol_spike &gt;= min_volume_spike and rel_strength &gt;= min_rel_strength and has_momentum:
-                score = (vol_spike * 2.0) + rel_strength + (ret_5d * 0.5)
-                qualifying.append({
-                    "symbol": sym,
-                    "name": q.get("name", sym),
-                    "price": round(price, 2),
-                    "day_change_pct": round(float(q.get("changesPercentage") or 0), 2),
-                    "volume": int(cur_vol),
-                    "avg_volume_20d": int(avg_vol_20),
-                    "volume_spike": round(vol_spike, 2),
-                    "ret_5d": round(ret_5d, 2),
-                    "ret_10d": round(ret_10d, 2),
-                    "ret_20d": round(ret_20d, 2),
-                    "sma_20": round(sma_20, 2),
-                    "rel_strength_vs_spy": round(rel_strength, 2),
-                    "spy_ret_20d": round(spy_ret_20d, 2),
-                    "market_cap": q.get("marketCap"),
-                    "score": round(score, 2),
-                })
+        above_sma20 = price > sma_20
+        has_momentum = above_sma20 and (ret_5d > 0 or ret_10d > 2.0)
+        if vol_spike >= min_volume_spike and rel_strength >= min_rel_strength and has_momentum:
+            score = (vol_spike * 2.0) + rel_strength + (ret_5d * 0.5)
+            qualifying.append({
+                "symbol": sym,
+                "name": q.get("name", sym),
+                "price": round(price, 2),
+                "volume_spike": round(vol_spike, 2),
+                "ret_5d": round(ret_5d, 2),
+                "ret_10d": round(ret_10d, 2),
+                "ret_20d": round(ret_20d, 2),
+                "sma_20": round(sma_20, 2),
+                "rel_strength_vs_spy": round(rel_strength, 2),
+                "score": round(score, 2),
+            })
 
-        await asyncio.gather(*(_evaluate(s) for s in symbols))
-        qualifying.sort(key=lambda x: x["score"], reverse=True)
-        return qualifying[:top_n]
+    await asyncio.gather(*(_evaluate(s) for s in symbols))
+    qualifying.sort(key=lambda x: x["score"], reverse=True)
+    return qualifying[:top_n]
 
-async def generate_signals_report() -&gt; str:
+
+async def generate_signals_report() -> str:
     candidates = await screen_signals()
     if not candidates:
         return (
-            "&lt;b&gt;📡 AI Trading Signals&lt;/b&gt;\n\n"
-            "No tickers met all screening criteria right now "
-            "(Volume Spike ≥ 1.5x, Relative Strength vs SPY ≥ +2.0%, Price &gt; SMA20 &amp; positive momentum)."
+            "<b>AI Savdo Signallari</b>\n\n"
+            "Hozircha filtrdan o'tgan aksiya topilmadi "
+            "(Hajm >= 1.5x, SPY ga nisbatan kuch >= +2.0%, Narx &gt; SMA20)."
         )
 
-    summary_lines = [
-        f"- {c['symbol']} ({c['name']}): Price ${c['price']} ({c['day_change_pct']:+.2f}% today), "
-        f"Vol Spike {c['volume_spike']}x (avg {c['avg_volume_20d']:,}), "
-        f"RS vs SPY {c['rel_strength_vs_spy']:+.2f}%, "
-        f"Momentum 5d={c['ret_5d']:+.2f}% / 10d={c['ret_10d']:+.2f}% / 20d={c['ret_20d']:+.2f}%, "
-        f"SMA20=${c['sma_20']}"
+    lines = [
+        f"- {c['symbol']} (${c['price']}): Vol {c['volume_spike']}x, "
+        f"RS {c['rel_strength_vs_spy']:+.2f}%, 5d={c['ret_5d']:+.2f}%, SMA20=${c['sma_20']}"
         for c in candidates
     ]
-
     prompt = (
-        "You are a concise, disciplined quantitative equity analyst. "
-        "Review these screened stock candidates that passed Volume Spike (&gt;=1.5x), "
-        "Relative Strength vs SPY (&gt;=+2%), and Price Momentum filters:\n\n"
-        + "\n".join(summary_lines)
-        + "\n\nFor each ticker, provide:\n"
-        "1. Signal: BUY, WATCH, or AVOID\n"
-        "2. Setup &amp; Catalyst Rationale (1-2 sentences referencing volume, RS, momentum)\n"
-        "3. Suggested Entry Zone, Target Price, and Stop-Loss (approximate levels based on price/SMA20)\n"
-        "4. Confidence: High, Medium, or Low\n"
-        "Keep it crisp and formatted for Telegram. Do not use Markdown tables."
+        "Uzbek tilida qisqa savdo signallari ber (BUY/WATCH/AVOID, sabab, taxminiy kirish/maqsad/stop, ishonch). "
+        "Moliyaviy maslahat emas.\n\n" + "\n".join(lines)
     )
-
     ai_text = await ask_gemini(prompt)
-    header = (
-        "&lt;b&gt;📡 Automated AI Trading Signals&lt;/b&gt;\n"
-        "&lt;i&gt;Criteria: Volume Spike ≥ 1.5x | RS vs SPY ≥ +2.0% | Price &gt; SMA20&lt;/i&gt;\n\n"
+    return (
+        "<b>Avtomatik AI Savdo Signallari</b>\n\n"
+        + html.escape(ai_text)
+        + "\n\n<i>Eslatma: bu moliyaviy maslahat emas.</i>"
     )
-    footer = "\n\n&lt;i&gt;⚠️ Not financial advice. Signals are AI-generated for informational purposes only.&lt;/i&gt;"
-    return header + html.escape(ai_text) + footer
 
-# ---------------------------------------------------------------------------
-# Existing Commands (summary preserved from prior bot.py)
-# ---------------------------------------------------------------------------
-async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -&gt; None:
-    if not is_authorized(update) or not update.message:
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update) or not update.effective_chat:
         return
-    await send_safe_html(
-        update.message,
-        "&lt;b&gt;Financial Bot Ready&lt;/b&gt;\n"
-        "/signals — Run AI stock screener &amp; trading signals\n"
-        "/signals broadcast — Run &amp; broadcast signals to channel\n"
-        "/market — Market summary (indices, VIX, movers)\n"
-        "/portfolio [CIK] — 13F institutional holdings\n"
-        "/congress [TICKER] — Senate/House trades\n"
-        "/analyze TICKER — Equity analysis\n"
-        "/news — On-demand morning news briefing",
+    msg = (
+        "<b>Bot tayyor</b>\n"
+        "/signals - AI signallar\n"
+        "/signals broadcast - Signallarni kanalga yuborish\n"
+        "/market - Bozor xulosasi\n"
+        "/news - Tonggi yangiliklar\n"
+        "/portfolio [CIK] - 13F portfel\n"
+        "/congress [TICKER] - Kongress savdolari\n"
+        "/analyze TICKER - Aksiya tahlili"
     )
+    await send_safe_html(update.effective_chat.id, msg, context)
 
-async def cmd_signals(update: Update, context: ContextTypes.DEFAULT_TYPE) -&gt; None:
+
+async def cmd_market(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update) or not update.effective_chat:
+        return
+    await update.effective_chat.send_action("typing")
+    try:
+        report = await build_market_summary()
+    except Exception:
+        logger.exception("Market summary error")
+        report = "Bozor xulosasini olishda xatolik."
+    await send_safe_html(update.effective_chat.id, html.escape(report), context)
+
+
+async def cmd_news(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update) or not update.effective_chat:
+        return
+    await update.effective_chat.send_action("typing")
+    try:
+        report = await build_morning_briefing()
+    except Exception:
+        logger.exception("News error")
+        report = "Yangiliklarni olishda xatolik."
+    await send_safe_html(update.effective_chat.id, html.escape(report), context)
+
+
+async def cmd_portfolio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update) or not update.effective_chat:
+        return
+    raw_cik = context.args[0] if context.args else DEFAULT_BERKSHIRE_CIK
+    cik = sanitize_cik(raw_cik)
+    if not cik:
+        await send_safe_html(update.effective_chat.id, "CIK noto'g'ri.", context)
+        return
+    await update.effective_chat.send_action("typing")
+    try:
+        report = await build_portfolio_summary(cik)
+    except Exception:
+        logger.exception("Portfolio error")
+        report = "13F ma'lumotini olishda xatolik."
+    await send_safe_html(update.effective_chat.id, html.escape(report), context)
+
+
+async def cmd_congress(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update) or not update.effective_chat:
+        return
+    ticker = sanitize_ticker(context.args[0]) if context.args else None
+    await update.effective_chat.send_action("typing")
+    try:
+        report = await build_congress_trades(ticker)
+    except Exception:
+        logger.exception("Congress error")
+        report = "Kongress ma'lumotini olishda xatolik."
+    await send_safe_html(update.effective_chat.id, html.escape(report), context)
+
+
+async def cmd_analyze(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update) or not update.effective_chat:
+        return
+    if not context.args:
+        await send_safe_html(update.effective_chat.id, "Misol: /analyze AAPL", context)
+        return
+    ticker = sanitize_ticker(context.args[0])
+    if not ticker:
+        await send_safe_html(update.effective_chat.id, "Ticker noto'g'ri.", context)
+        return
+    await update.effective_chat.send_action("typing")
+    try:
+        report = await build_stock_analysis(ticker)
+    except Exception:
+        logger.exception("Analyze error")
+        report = f"{ticker} tahlilida xatolik."
+    await send_safe_html(update.effective_chat.id, html.escape(report), context)
+
+
+async def cmd_signals(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_authorized(update) or not update.message:
         return
     should_broadcast = bool(context.args and context.args[0].lower() == "broadcast")
-    status_msg = await update.message.reply_text("⏳ Screening FMP data and running Gemini signal analysis...")
+    status_msg = await update.message.reply_text("Signallar tayyorlanmoqda...")
     try:
         report = await generate_signals_report()
         if should_broadcast:
-            for chunk in chunk_text(report, 4000):
-                await context.bot.send_message(
-                    chat_id=TELEGRAM_CHANNEL_ID,
-                    text=chunk,
-                    parse_mode=ParseMode.HTML,
-                    disable_web_page_preview=True,
-                )
-            await status_msg.edit_text("✅ AI trading signals broadcasted to channel.")
+            await send_safe_html(TELEGRAM_CHANNEL_ID, report, context)
+            await status_msg.edit_text("Signallar kanalga yuborildi.")
         else:
             await status_msg.delete()
-            await send_safe_html(update.message, report)
+            await send_safe_html(update.message.chat_id, report, context)
     except Exception:
-        logger.exception("Error generating /signals")
-        await status_msg.edit_text("⚠️ Failed to generate trading signals. Check server logs.")
+        logger.exception("Signals error")
+        await status_msg.edit_text("Signallarni yaratishda xatolik.")
 
-async def scheduled_signals_broadcast(context: ContextTypes.DEFAULT_TYPE) -&gt; None:
+
+async def morning_broadcast_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    try:
+        briefing = await build_morning_briefing()
+        header = f"<b>Tonggi bozor sharhi ({dt.datetime.now(TZ).strftime('%Y-%m-%d')})</b>\n\n"
+        await send_safe_html(TELEGRAM_CHANNEL_ID, header + html.escape(briefing), context)
+    except Exception:
+        logger.exception("Morning broadcast failed")
+
+
+async def scheduled_signals_broadcast(context: ContextTypes.DEFAULT_TYPE) -> None:
     try:
         report = await generate_signals_report()
-        for chunk in chunk_text(report, 4000):
-            await context.bot.send_message(
-                chat_id=TELEGRAM_CHANNEL_ID,
-                text=chunk,
-                parse_mode=ParseMode.HTML,
-                disable_web_page_preview=True,
-            )
+        await send_safe_html(TELEGRAM_CHANNEL_ID, report, context)
     except Exception:
-        logger.exception("Scheduled signals broadcast failed")
+        logger.exception("Signals broadcast failed")
 
-# ---------------------------------------------------------------------------
-# Entrypoint
-# ---------------------------------------------------------------------------
-def main() -&gt; None:
-    app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
+
+def main() -> None:
+    app: Application = ApplicationBuilder().token(TELEGRAM_BOT_TOKEN).build()
+
     app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("help", cmd_start))
+    app.add_handler(CommandHandler("market", cmd_market))
+    app.add_handler(CommandHandler("news", cmd_news))
+    app.add_handler(CommandHandler("portfolio", cmd_portfolio))
+    app.add_handler(CommandHandler("congress", cmd_congress))
+    app.add_handler(CommandHandler("analyze", cmd_analyze))
     app.add_handler(CommandHandler("signals", cmd_signals))
-    # Existing handlers (/market, /portfolio, /congress, /analyze, /news) remain registered here.
 
-    if app.job_queue:
-        app.job_queue.run_daily(
-            scheduled_signals_broadcast,
-            time=time(hour=SIGNALS_BROADCAST_HOUR, minute=SIGNALS_BROADCAST_MINUTE, tzinfo=TIMEZONE),
-            name="daily_ai_signals",
-        )
+    if app.job_queue is None:
+        raise RuntimeError("JobQueue mavjud emas. python-telegram-bot[job-queue] o'rnating.")
 
-    logger.info("Bot starting...")
-    app.run_polling()
+    app.job_queue.run_daily(
+        morning_broadcast_job,
+        time=dt.time(hour=BROADCAST_HOUR, minute=BROADCAST_MINUTE, tzinfo=TZ),
+        name="morning_news_broadcast",
+    )
+    app.job_queue.run_daily(
+        scheduled_signals_broadcast,
+        time=dt.time(hour=SIGNALS_BROADCAST_HOUR, minute=SIGNALS_BROADCAST_MINUTE, tzinfo=TZ),
+        name="daily_ai_signals",
+    )
+
+    logger.info("Bot ishga tushdi.")
+    app.run_polling(drop_pending_updates=True)
+
 
 if __name__ == "__main__":
     main()
