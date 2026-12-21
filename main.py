@@ -166,4 +166,7 @@ if __name__ == "__main__":
         "SEC 13D / 13G • FORM 4",
         sample_data,
     )
+import os
+import telebot
+bot = telebot.TeleBot(os.getenv('TELEGRAM_BOT_TOKEN'))
 bot.polling(none_stop=True)
