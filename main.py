@@ -166,3 +166,4 @@ if __name__ == "__main__":
         "SEC 13D / 13G • FORM 4",
         sample_data,
     )
+bot.polling(none_stop=True)
