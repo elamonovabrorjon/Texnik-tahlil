@@ -9,3 +9,4 @@ sec-edgar-downloader
 openpyxl
 pyTelegramBotAPI
 python-dotenv
+pillow
