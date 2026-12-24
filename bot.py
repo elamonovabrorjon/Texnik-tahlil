@@ -1,190 +1,198 @@
-import asyncio
-import logging
 import os
-from datetime import datetime, timedelta
-
-import finnhub
-import google.generativeai as genai
-import pandas as pd
+import io
+import time
+import requests
 import yfinance as yf
-from ta.momentum import RSIIndicator
-from ta.trend import EMAIndicator
-from telegram import Update
-from telegram.constants import ParseMode
-from telegram.error import TelegramError
-from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes
+import matplotlib.pyplot as plt
+import pytz
+from datetime import datetime
+from dotenv import load_dotenv
+from google import genai
 
-logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    level=logging.INFO,
-)
-logger = logging.getLogger(__name__)
+load_dotenv()
 
-BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-FINNHUB_KEY = os.getenv("FINNHUB_API_KEY")
-CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID")
+# Sozlamalar (.env yoki Render Environment Variables dan olinadi)
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "").strip()
+CHANNEL_ID = os.getenv("CHANNEL_ID", "").strip()
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 
-genai.configure(api_key=GEMINI_API_KEY)
-model = genai.GenerativeModel("gemini-2.5-flash")
-finnhub_client = finnhub.Client(api_key=FINNHUB_KEY)
+# Gemini AI ni sozlash
+ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
-TICKER_ROTATION = ["NVDA", "AAPL", "MSFT"]
-rotation_index = 0
+# Toshkent vaqt mintaqasi
+TASHKENT_TZ = pytz.timezone("Asia/Tashkent")
 
 
-def get_next_ticker() -> str:
-    global rotation_index
-    ticker = TICKER_ROTATION[rotation_index]
-    rotation_index = (rotation_index + 1) % len(TICKER_ROTATION)
-    return ticker
+def get_tashkent_time() -> str:
+    """Joriy Toshkent vaqtini DD.MM.YYYY HH:MM formatida qaytaradi."""
+    now = datetime.now(TASHKENT_TZ)
+    return now.strftime("%d.%m.%Y %H:%M")
 
 
-def get_latest_news_with_image(ticker: str):
-    today = datetime.utcnow()
-    week_ago = today - timedelta(days=7)
+def generate_stock_chart(ticker: str) -> io.BytesIO | None:
+    """Aksiya uchun oxirgi 1 oylik grafik chizib, xotiraga (BytesIO) saqlaydi."""
     try:
-        news_list = finnhub_client.company_news(
-            ticker,
-            _from=week_ago.strftime("%Y-%m-%d"),
-            to=today.strftime("%Y-%m-%d"),
-        )
-        if not news_list:
+        stock = yf.Ticker(ticker)
+        hist = stock.history(period="1mo")
+        if hist.empty:
             return None
-        for item in news_list[:10]:
-            if item.get("image"):
-                return {
-                    "headline": item.get("headline", ""),
-                    "summary": item.get("summary", ""),
-                    "image": item.get("image", ""),
-                    "url": item.get("url", ""),
-                    "source": item.get("source", ""),
-                }
-        first = news_list[0]
-        return {
-            "headline": first.get("headline", ""),
-            "summary": first.get("summary", ""),
-            "image": "",
-            "url": first.get("url", ""),
-            "source": first.get("source", ""),
-        }
+
+        plt.style.use("dark_background")
+        fig, ax = plt.subplots(figsize=(10, 5))
+
+        color = "#00C853" if hist["Close"].iloc[-1] >= hist["Close"].iloc[0] else "#FF3D00"
+        ax.plot(hist.index, hist["Close"], color=color, linewidth=2.5)
+        ax.fill_between(hist.index, hist["Close"], color=color, alpha=0.15)
+
+        ax.set_title(f"{ticker} — Oxirgi 1 oylik dinamika", fontsize=14, color="white", pad=12)
+        ax.set_ylabel("Narx (USD)", fontsize=11, color="white")
+        ax.grid(True, linestyle="--", alpha=0.25)
+        fig.autofmt_xdate()
+        plt.tight_layout()
+
+        buf = io.BytesIO()
+        plt.savefig(buf, format="png", dpi=150)
+        buf.seek(0)
+        plt.close(fig)
+        return buf
     except Exception as e:
-        logger.error("Finnhub xatosi (%s): %s", ticker, e)
+        print(f"Grafik chizishda xatolik ({ticker}): {e}")
         return None
 
 
-def get_ai_news_comment(ticker: str, headline: str, summary: str) -> str:
-    prompt = (
-        f"Quyidagi {ticker} aksiyasiga oid yangilikni o'zbek tilida qisqa va aniq tahlil qilib ber:\n"
-        f"Sarlavha: {headline}\n"
-        f"Qisqacha: {summary}\n\n"
-        f"Format:\n1. Asosiy mazmun.\n2. Investorlar uchun ta'siri."
-    )
+def translate_and_analyze(title: str, summary: str, ticker: str) -> tuple[str, str]:
+    """Yangilikni to'liq o'zbekchaga tarjima qiladi va oxiriga AI izoh yozadi."""
+    if not ai_client:
+        return (
+            title,
+            f"{ticker} aksiyasi atrofidagi bu yangilik bozordagi investorlar kayfiyatiga ta'sir ko'rsatishi mumkin."
+        )
+
+    prompt = f"""
+Siz professional moliya tahlilchisisiz. Quyidagi yangilikni to'liq, ravon o'zbek tiliga tarjima qiling va {ticker} aksiyasi uchun qisqa tahliliy izoh bering.
+Javobda inglizcha gaplar qolmasin (faqat aksiya tikerlari va brend nomlari qolishi mumkin).
+
+Sarlavha: {title}
+Qisqacha mazmun: {summary}
+
+Javobni aynan quyidagi formatda bering:
+SARLAVHA: (o'zbekcha sarlavha)
+IZOH: (2-3 gapdan iborat o'zbekcha AI tahliliy izohi)
+"""
     try:
-        resp = model.generate_content(prompt)
-        return (resp.text or "").strip() or "AI izohi bo'sh qaytdi."
+        response = ai_client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=prompt,
+        )
+        text = response.text.strip()
+        uz_title = title
+        ai_comment = ""
+
+        if "SARLAVHA:" in text and "IZOH:" in text:
+            parts = text.split("IZOH:")
+            uz_title = parts[0].replace("SARLAVHA:", "").strip()
+            ai_comment = parts[1].strip()
+        else:
+            ai_comment = text
+
+        return uz_title, ai_comment
     except Exception as e:
-        logger.error("Gemini xatosi: %s", e)
-        return "AI izohini olishda xatolik yuz berdi."
+        print(f"AI xatolik: {e}")
+        # Xatolik yuz bersa ham kanalga inglizcha yoki xunuk xato matni chiqmaydi
+        return (
+            title,
+            f"Ushbu xabar {ticker} bo‘yicha qisqa va o‘rta muddatli savdolarda faollikni oshirishi kutilmoqda."
+        )
 
 
-def analyze_technical(ticker: str) -> str:
-    df = yf.download(ticker, period="1y", interval="1d", progress=False, auto_adjust=True)
-    if df is None or df.empty:
-        return f"{ticker} bo'yicha narx ma'lumoti topilmadi."
-    if isinstance(df.columns, pd.MultiIndex):
-        df.columns = df.columns.get_level_values(0)
+def fetch_latest_news(ticker: str) -> dict | None:
+    """Yahoo Finance dan eng so'nggi yangilik va uning haqiqiy manbasini oladi."""
+    try:
+        stock = yf.Ticker(ticker)
+        news_list = stock.news
+        if not news_list:
+            return None
 
-    close = df["Close"].dropna()
-    if len(close) < 200:
-        return f"{ticker} uchun EMA(200) tarixi yetarli emas."
+        item = news_list[0]
+        # yfinance yangi va eski formatlarini qo'llab-quvvatlash
+        content = item.get("content", item)
+        title = content.get("title", "")
+        summary = content.get("summary", "") or content.get("description", "")
 
-    rsi = RSIIndicator(close=close, window=14).rsi().iloc[-1]
-    ema20 = EMAIndicator(close=close, window=20).ema_indicator().iloc[-1]
-    ema50 = EMAIndicator(close=close, window=50).ema_indicator().iloc[-1]
-    ema200 = EMAIndicator(close=close, window=200).ema_indicator().iloc[-1]
-    price = float(close.iloc[-1])
+        # Haqiqiy manbani aniqlash
+        provider = content.get("provider", {})
+        if isinstance(provider, dict):
+            source = provider.get("displayName", "")
+        else:
+            source = item.get("publisher", "")
 
-    if price > ema200 and ema20 > ema50:
-        trend = "YUQORI (Bullish)"
-    elif price < ema200 and ema20 < ema50:
-        trend = "PAST (Bearish)"
+        if not source:
+            source = "Yahoo Finance"
+
+        if not title:
+            return None
+
+        return {"title": title, "summary": summary, "source": source}
+    except Exception as e:
+        print(f"Yangilik olishda xatolik ({ticker}): {e}")
+        return None
+
+
+def send_telegram_post(caption: str, image_buf: io.BytesIO | None):
+    """Xabarni grafik rasm bilan (yoki rasmsiz) Telegram kanalga yuboradi."""
+    if image_buf:
+        url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendPhoto"
+        files = {"photo": ("chart.png", image_buf, "image/png")}
+        data = {
+            "chat_id": CHANNEL_ID,
+            "caption": caption,
+            "parse_mode": "HTML"
+        }
+        resp = requests.post(url, data=data, files=files, timeout=30)
     else:
-        trend = "ARALASH / NEYTRAL"
+        url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+        data = {
+            "chat_id": CHANNEL_ID,
+            "text": caption,
+            "parse_mode": "HTML"
+        }
+        resp = requests.post(url, data=data, timeout=30)
 
-    return (
-        f"📊 {ticker} — D1 texnik holat\n"
-        f"Narx: {price:.2f} | Trend: {trend}\n"
-        f"RSI (14): {rsi:.1f}\n"
-        f"EMA 20 / 50 / 200: {ema20:.2f} / {ema50:.2f} / {ema200:.2f}"
-    )
+    print("Telegram javobi:", resp.status_code, resp.text)
 
 
-async def post_report(bot) -> None:
-    ticker = get_next_ticker()
-    news = await asyncio.to_thread(get_latest_news_with_image, ticker)
-    if not news:
-        logger.info("%s uchun yangilik topilmadi.", ticker)
-        return
+def run_job():
+    # Kuzatiladigan aksiyalar ro'yxati
+    tickers = ["AAPL", "TSLA", "NVDA", "MSFT"]
+    sent_titles = set()
 
-    ai_comment = await asyncio.to_thread(
-        get_ai_news_comment, ticker, news["headline"], news["summary"]
-    )
-    tech_text = await asyncio.to_thread(analyze_technical, ticker)
-    now_str = datetime.now().strftime("%d.%m.%Y %H:%M")
+    for ticker in tickers:
+        news = fetch_latest_news(ticker)
+        if not news or news["title"] in sent_titles:
+            continue
 
-    caption = (
-        f"⏰ {now_str}\n\n{tech_text}\n\n"
-        f"📰 {ticker} — Yangilik\n\n"
-        f"{news['headline']}\n\n"
-        f"🤖 AI izohi:\n{ai_comment}\n\n"
-        f"🔗 Manba: {news['source']} — {news['url']}"
-    )
+        sent_titles.add(news["title"])
+        uz_title, ai_comment = translate_and_analyze(
+            news["title"], news["summary"], ticker
+        )
+        chart_buf = generate_stock_chart(ticker)
+        current_time = get_tashkent_time()
 
-    if news["image"] and len(caption) <= 1024:
-        try:
-            await bot.send_photo(chat_id=CHANNEL_ID, photo=news["image"], caption=caption)
-            return
-        except TelegramError as e:
-            logger.warning("Rasm yuborilmadi, matn yuboriladi: %s", e)
-
-    for i in range(0, len(caption), 4000):
-        await bot.send_message(
-            chat_id=CHANNEL_ID,
-            text=caption[i : i + 4000],
-            disable_web_page_preview=True,
+        caption = (
+            f"📊 <b>{uz_title}</b>\n\n"
+            f"🕒 Vaqt: {current_time}\n"
+            f"📰 Manba: {news['source']}\n\n"
+            f"🤖 <b>AI izohi:</b>\n{ai_comment}\n\n"
+            f"Kanal @bbloomberg_uz"
         )
 
-
-async def scheduler_loop(app) -> None:
-    while True:
-        try:
-            await post_report(app.bot)
-        except Exception as e:
-            logger.error("Loop xatosi: %s", e)
-        await asyncio.sleep(43200)
-
-
-async def post_init(app) -> None:
-    app.create_task(scheduler_loop(app))
-
-
-async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if update.message:
-        await update.message.reply_text(
-            "Bot ishlab turibdi va avtomatik xabar yuborishga sozlangan.",
-            parse_mode=ParseMode.MARKDOWN,
-        )
-
-
-def main() -> None:
-    if not all([BOT_TOKEN, GEMINI_API_KEY, FINNHUB_KEY, CHANNEL_ID]):
-        raise RuntimeError("Barcha kerakli o'zgaruvchilar o'rnatilmagan!")
-
-    app = ApplicationBuilder().token(BOT_TOKEN).post_init(post_init).build()
-    app.add_handler(CommandHandler("start", start_cmd))
-    app.run_polling(drop_pending_updates=True)
+        send_telegram_post(caption, chart_buf)
+        time.sleep(5)
 
 
 if __name__ == "__main__":
-    main()
+    print(f"Bot ishga tushdi ({get_tashkent_time()} Toshkent vaqti)...")
+    while True:
+        run_job()
+        # Har 1 soatda (3600 soniya) bir marta yangiliklarni tekshiradi
+        time.sleep(3600)
