@@ -1,12 +1,6 @@
-python-telegram-bot[job-queue]
-flask
+python-telegram-bot
+finnhub-python
+google-generativeai
 yfinance
 pandas
-numpy
-google-genai
-schedule
-sec-edgar-downloader
-openpyxl
-pyTelegramBotAPI
-python-dotenv
-pillow
+ta
