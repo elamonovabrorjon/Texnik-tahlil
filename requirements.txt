@@ -1,6 +1,6 @@
-python-telegram-bot
-finnhub-python
-google-generativeai
+requests
+python-dotenv
 yfinance
-pandas
-ta
+matplotlib
+pytz
+google-genai
