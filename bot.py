@@ -1,8 +1,9 @@
 import logging
 import os
-from datetime import datetime, timedelta, timezone
+import asyncio
+from datetime import datetime, timedelta
 import finnhub
-from google import genai
+import google.generativeai as genai
 import pandas as pd
 import yfinance as yf
 from ta.momentum import RSIIndicator
@@ -16,19 +17,17 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# Render Environment Variables kalitlari
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 FINNHUB_KEY = os.getenv("FINNHUB_API_KEY")
-TELEGRAM_CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID")
+CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID")
 
-genai_client = genai.Client(api_key=GEMINI_API_KEY)
+genai.configure(api_key=GEMINI_API_KEY)
+model = genai.GenerativeModel("gemini-1.5-flash")
 finnhub_client = finnhub.Client(api_key=FINNHUB_KEY)
 
-# Navbat bilan almashtiriladigan aksiyalar
 TICKER_ROTATION = ["NVDA", "AAPL", "MSFT"]
 rotation_index = 0
-
 
 def get_next_ticker() -> str:
     global rotation_index
@@ -36,9 +35,8 @@ def get_next_ticker() -> str:
     rotation_index = (rotation_index + 1) % len(TICKER_ROTATION)
     return ticker
 
-
 def get_latest_news_with_image(ticker: str):
-    today = datetime.now(timezone.utc)
+    today = datetime.utcnow()
     week_ago = today - timedelta(days=7)
     try:
         news_list = finnhub_client.company_news(
@@ -69,26 +67,19 @@ def get_latest_news_with_image(ticker: str):
         logger.error(f"Finnhub xatosi ({ticker}): {e}")
         return None
 
-
 def get_ai_news_comment(ticker: str, headline: str, summary: str) -> str:
     prompt = (
         f"Quyidagi {ticker} aksiyasiga oid yangilikni o'zbek tilida qisqa va aniq tahlil qilib ber:\n"
         f"Sarlavha: {headline}\n"
         f"Qisqacha: {summary}\n\n"
-        f"Format (3-4 qator, lo'nda bo'lsin):\n"
-        f"1. Yangilikning asosiy mazmuni.\n"
-        f"2. Investorlar uchun ta'siri."
+        f"Format:\n1. Asosiy mazmun.\n2. Investorlar uchun ta'siri."
     )
     try:
-        resp = genai_client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=prompt,
-        )
-        return (resp.text or "").strip() or "AI izohi bo'sh qaytdi."
+        resp = model.generate_content(prompt)
+        return resp.text.strip()
     except Exception as e:
         logger.error(f"Gemini xatosi: {e}")
         return "AI izohini olishda xatolik yuz berdi."
-
 
 def analyze_technical(ticker: str) -> str:
     df = yf.download(ticker, period="1y", interval="1d", progress=False, auto_adjust=True)
@@ -121,18 +112,18 @@ def analyze_technical(ticker: str) -> str:
         f"EMA 20 / 50 / 200: `{ema20:.2f}` / `{ema50:.2f}` / `{ema200:.2f}`"
     )
 
-
-async def send_report_to_target(context: ContextTypes.DEFAULT_TYPE, chat_id, ticker: str):
+async def post_report(bot):
+    ticker = get_next_ticker()
     news = get_latest_news_with_image(ticker)
     if not news:
-        await context.bot.send_message(chat_id=chat_id, text=f"{ticker} bo'yicha yangilik topilmadi.")
         return
 
     ai_comment = get_ai_news_comment(ticker, news["headline"], news["summary"])
     tech_text = analyze_technical(ticker)
-
+    now_str = datetime.now().strftime("%d.%m.%Y %H:%M")
+    
     caption = (
-        f"{tech_text}\n\n"
+        f"⏰ `{now_str}`\n\n{tech_text}\n\n"
         f"📰 *{ticker} — Yangilik*\n\n"
         f"*{news['headline']}*\n\n"
         f"🤖 *AI izohi:*\n{ai_comment}\n\n"
@@ -141,62 +132,36 @@ async def send_report_to_target(context: ContextTypes.DEFAULT_TYPE, chat_id, tic
 
     if news["image"] and len(caption) <= 1024:
         try:
-            await context.bot.send_photo(
-                chat_id=chat_id,
-                photo=news["image"],
-                caption=caption,
-                parse_mode="Markdown",
-            )
+            await bot.send_photo(chat_id=CHANNEL_ID, photo=news["image"], caption=caption, parse_mode="Markdown")
             return
         except Exception as e:
-            logger.error(f"Rasm yuborishda xato ({chat_id}): {e}")
+            logger.error(f"Rasm yuborishda xato: {e}")
 
-    await context.bot.send_message(
-        chat_id=chat_id,
-        text=caption,
-        parse_mode="Markdown",
-        disable_web_page_preview=False,
-    )
+    await bot.send_message(chat_id=CHANNEL_ID, text=caption, parse_mode="Markdown")
 
-
-async def send_cyclic_report(context: ContextTypes.DEFAULT_TYPE):
-    ticker = get_next_ticker()
-    user_chat_id = context.job.chat_id
-
-    await send_report_to_target(context, user_chat_id, ticker)
-
-    if TELEGRAM_CHANNEL_ID:
+async def scheduler_loop(application):
+    await application.initialize()
+    await application.start()
+    while True:
         try:
-            channel_id = int(TELEGRAM_CHANNEL_ID) if TELEGRAM_CHANNEL_ID.lstrip("-").isdigit() else TELEGRAM_CHANNEL_ID
-            await send_report_to_target(context, channel_id, ticker)
+            await post_report(application.bot)
         except Exception as e:
-            logger.error(f"Kanalga yuborishda xato: {e}")
-
+            logger.error(f"Loop xatosi: {e}")
+        await asyncio.sleep(43200)
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    chat_id = update.effective_chat.id
-    context.job_queue.run_once(send_cyclic_report, 1, chat_id=chat_id, name=str(chat_id))
-    await update.message.reply_text("Navbatdagi aksiya tahlili bot va kanalga tayyorlanmoqda...")
-
+    await update.message.reply_text("Bot ishlab turibdi va avtomatik xabar yuborishga sozlangan.", parse_mode="Markdown")
 
 def main() -> None:
-    missing = [
-        name
-        for name, val in [
-            ("TELEGRAM_BOT_TOKEN", BOT_TOKEN),
-            ("GEMINI_API_KEY", GEMINI_API_KEY),
-            ("FINNHUB_API_KEY", FINNHUB_KEY),
-            ("TELEGRAM_CHANNEL_ID", TELEGRAM_CHANNEL_ID),
-        ]
-        if not val
-    ]
-    if missing:
-        raise RuntimeError(f"Render Environment Variablesda yetishmayotgan kalitlar: {', '.join(missing)}")
+    if not BOT_TOKEN or not GEMINI_API_KEY or not FINNHUB_KEY or not CHANNEL_ID:
+        raise RuntimeError("Barcha kerakli o'zgaruvchilar o'rnatilmagan!")
 
     app = ApplicationBuilder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start_cmd))
+    
+    loop = asyncio.get_event_loop()
+    loop.create_task(scheduler_loop(app))
     app.run_polling()
-
 
 if __name__ == "__main__":
     main()
