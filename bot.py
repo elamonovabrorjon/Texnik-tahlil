@@ -362,7 +362,6 @@ def main():
     else:
         logger.warning("JobQueue faol emas! python-telegram-bot[job-queue] o'rnatilganini tekshiring.")
 
-    app.run_polling(drop_pending_updates=True)
-
+    try: app.run_polling()
 if __name__ == "__main__":
     main()
