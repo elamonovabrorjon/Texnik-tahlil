@@ -13,9 +13,9 @@ load_dotenv()
 
 # Sozlamalar (.env yoki Render Environment Variables dan olinadi)
 TELEGRAM_TOKEN = "8535679705:AAGlvH6Ue8krz38EwwfGyR0RGjPOgsiJKCU"
-CHANNEL_ID = os.getenv("CHANNEL_ID", "").strip()
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-FINNHUB_API_KEY = os.getenv("FINNHUB_API_KEY", "").strip()
+CHANNEL_ID = "CHANNEL_ID"
+GEMINI_API_KEY = "GEMINI_API_KEY"
+FINNHUB_API_KEY = "FINNHUB_API_KEY"
 
 # Gemini AI ni sozlash
 ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
