@@ -3,6 +3,7 @@ import io
 import json
 import html
 import asyncio
+import logging
 import threading
 import textwrap
 import xml.etree.ElementTree as ET
@@ -16,6 +17,13 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.patches import FancyBboxPatch
+
+# ==================== LOGLASH ====================
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
+)
+logger = logging.getLogger("bbloomberg_uz")
 
 # ==================== SOZLAMALAR ====================
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
@@ -46,8 +54,8 @@ def load_seen() -> set:
                 data = json.load(f)
                 if isinstance(data, list):
                     return set(data)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("seen_news.json o'qilmadi: %s", exc)
     return set()
 
 def save_seen(seen_set: set):
@@ -55,8 +63,8 @@ def save_seen(seen_set: set):
         items = list(seen_set)[-MAX_SEEN:]
         with open(SEEN_FILE, "w", encoding="utf-8") as f:
             json.dump(items, f, ensure_ascii=False)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("seen_news.json saqlanmadi: %s", exc)
 
 SEEN_LINKS = load_seen()
 
@@ -75,12 +83,14 @@ class HealthCheckHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.end_headers()
         self.wfile.write(b"OK")
+
     def log_message(self, format, *args):
         pass
 
 def run_health_server():
     port = int(os.environ.get("PORT", 10000))
     server = HTTPServer(("0.0.0.0", port), HealthCheckHandler)
+    logger.info("Health server %s-portda ishga tushdi", port)
     server.serve_forever()
 
 # ==================== YORDAMCHI FUNKSIYALAR ====================
@@ -153,7 +163,8 @@ def generate_themed_image(title: str, source: str) -> io.BytesIO | None:
         buf.seek(0)
         plt.close(fig)
         return buf
-    except Exception:
+    except Exception as exc:
+        logger.warning("Rasm yaratishda xato: %s", exc)
         return None
 
 def filter_financial_news(title: str) -> bool:
@@ -174,26 +185,71 @@ def filter_financial_news(title: str) -> bool:
     ]
     return any(w in t for w in finance_keywords)
 
+def fallback_uz_comment(source: str, title: str) -> str:
+    category, _, _, _ = detect_topic_theme(title)
+    return (
+        f"{category} yo'nalishidagi yangilik ({source}). "
+        "Batafsil raqamlar va bozor reaksiyasi uchun manba havolasini ko'ring."
+    )
+
 def summarize_with_gemini(source: str, title: str) -> str:
+    """Gemini orqali yangilikni o'zbekcha qisqacha izohlash; xatoda zaxira izoh qaytaradi."""
     if not GEMINI_API_KEY:
-        return f"🔹 {title}"
+        logger.warning("GEMINI_API_KEY topilmadi, zaxira izoh ishlatilmoqda")
+        return fallback_uz_comment(source, title)
+
     try:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
+        url = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
+        )
         prompt = (
-            "Quyidagi moliyaviy yangilikni o'zbek tilida (lotin yozuvida) 1-2 ta qisqa, aniq va tushunarli jumlada yoz. "
-            "Faqat bozor, aksiya yoki iqtisodiyotga oid qismini ajratib ko'rsat.\n"
+            "Ushbu moliyaviy yangilikning mohiyatini o'zbek tilida (lotin yozuvida) "
+            "1-2 ta qisqa, aniq va investorlar uchun tushunarli jumlada izohla. "
+            "Kirish so'zlari yozma, faqat izohning o'zini ber.\n"
             f"Manba: {source}\n"
             f"Sarlavha: {title}"
         )
-        resp = requests.post(url, json={"contents": [{"parts": [{"text": prompt}]}]}, timeout=10)
-        if resp.status_code == 200:
-            data = resp.json()
-            text = data.get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "").strip()
-            if text:
-                return text
-    except Exception:
-        pass
-    return f"🔹 {title}"
+        resp = requests.post(
+            url,
+            json={"contents": [{"parts": [{"text": prompt}]}]},
+            timeout=15,
+        )
+        if resp.status_code != 200:
+            logger.warning("Gemini API xato (%s): %s", resp.status_code, resp.text[:200])
+            return fallback_uz_comment(source, title)
+
+        data = resp.json()
+        parts = (
+            data.get("candidates", [{}])[0]
+            .get("content", {})
+            .get("parts", [])
+        )
+        text = " ".join(p.get("text", "").strip() for p in parts if p.get("text")).strip()
+        return text or fallback_uz_comment(source, title)
+    except Exception as exc:
+        logger.warning("Gemini so'rovida istisno: %s", exc)
+        return fallback_uz_comment(source, title)
+
+def build_caption(source_name: str, title: str, summary_text: str, link: str) -> str:
+    safe_title = html.escape(title.strip())
+    safe_src = html.escape(source_name or "Manba")
+    safe_link = html.escape(link.strip(), quote=True) if link else ""
+    safe_summary = html.escape(summary_text.strip()) if summary_text else ""
+
+    summary_part = f"\n\n<b>Izoh:</b> {safe_summary}" if safe_summary else ""
+    footer = (
+        f'\n\n🔗 <a href="{safe_link}"><b>Manba: {safe_src}</b></a>'
+        if safe_link.startswith("http")
+        else f"\n\n📌 <b>Manba: {safe_src}</b>"
+    )
+
+    caption = f"<b>{safe_title}</b>{summary_part}{footer}"
+    if len(caption) > 1000:
+        allowed_summary = max(120, 950 - len(safe_title) - len(footer))
+        trimmed = html.escape(summary_text.strip()[:allowed_summary]) + "..."
+        caption = f"<b>{safe_title}</b>\n\n<b>Izoh:</b> {trimmed}{footer}"
+    return caption
 
 # ==================== MA'LUMOT YIG'ISH ====================
 def fetch_finnhub_news() -> list[dict]:
@@ -215,8 +271,8 @@ def fetch_finnhub_news() -> list[dict]:
                 key = str(row.get("id") or link or title)
                 if title and filter_financial_news(title) and remember_key(key):
                     items.append({"source": src, "title": title, "link": link, "image": img_url})
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Finnhub xato: %s", exc)
     return items
 
 def fetch_rss_news() -> list[dict]:
@@ -237,24 +293,10 @@ def fetch_rss_news() -> list[dict]:
                 key = link or f"{source_name}:{title}"
                 if remember_key(key):
                     items.append({"source": source_name, "title": title, "link": link, "image": img_url})
-        except Exception:
+        except Exception as exc:
+            logger.warning("RSS xato (%s): %s", source_name, exc)
             continue
     return items
-
-# ==================== XAVFSIZ CAPTION YASASH ====================
-def build_safe_caption(summary_text: str, source_name: str, link: str) -> str:
-    safe_src = html.escape(source_name or "Manba")
-    safe_link = html.escape(link.strip(), quote=True) if link else ""
-    footer = (
-        f'\n\n🔗 <a href="{safe_link}"><b>Manba: {safe_src}</b></a>'
-        if safe_link.startswith("http")
-        else f"\n\n📌 <b>Manba: {safe_src}</b>"
-    )
-    max_summary_len = 1000 - len(footer)
-    safe_summary = html.escape(summary_text.strip())
-    if len(safe_summary) > max_summary_len:
-        safe_summary = safe_summary[: max_summary_len - 3].rstrip() + "..."
-    return f"{safe_summary}{footer}"
 
 # ==================== BOT ASOSIY QISMI ====================
 async def poll_news_job(context: ContextTypes.DEFAULT_TYPE):
@@ -267,8 +309,8 @@ async def poll_news_job(context: ContextTypes.DEFAULT_TYPE):
         link = entry["link"]
         img_url = entry.get("image", "")
 
-        summary_text = summarize_with_gemini(source_name, title)
-        caption = build_safe_caption(summary_text, source_name, link)
+        summary_text = await asyncio.to_thread(summarize_with_gemini, source_name, title)
+        caption = build_caption(source_name, title, summary_text, link)
 
         photo_to_send = None
         if img_url and img_url.startswith("http"):
@@ -297,8 +339,8 @@ async def poll_news_job(context: ContextTypes.DEFAULT_TYPE):
                     parse_mode="HTML",
                     disable_web_page_preview=True,
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Kanalga yuborishda xato: %s", exc)
 
         await asyncio.sleep(1.0)
 
@@ -317,6 +359,8 @@ def main():
 
     if app.job_queue:
         app.job_queue.run_repeating(poll_news_job, interval=300, first=5)
+    else:
+        logger.warning("JobQueue faol emas! python-telegram-bot[job-queue] o'rnatilganini tekshiring.")
 
     app.run_polling(drop_pending_updates=True)
 
