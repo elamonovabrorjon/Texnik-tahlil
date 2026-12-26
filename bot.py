@@ -193,7 +193,6 @@ def fallback_uz_comment(source: str, title: str) -> str:
     )
 
 def summarize_with_gemini(source: str, title: str) -> str:
-    """Gemini orqali yangilikni o'zbekcha qisqacha izohlash; xatoda zaxira izoh qaytaradi."""
     if not GEMINI_API_KEY:
         logger.warning("GEMINI_API_KEY topilmadi, zaxira izoh ishlatilmoqda")
         return fallback_uz_comment(source, title)
@@ -345,7 +344,8 @@ async def poll_news_job(context: ContextTypes.DEFAULT_TYPE):
         await asyncio.sleep(1.0)
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(f"✅ @{BRAND_NAME} ishga tushdi.", parse_mode="HTML")
+    if update.message:
+        await update.message.reply_text(f"✅ @{BRAND_NAME} ishga tushdi.", parse_mode="HTML")
     await poll_news_job(context)
 
 def main():
@@ -361,7 +361,8 @@ def main():
         app.job_queue.run_repeating(poll_news_job, interval=300, first=5)
     else:
         logger.warning("JobQueue faol emas! python-telegram-bot[job-queue] o'rnatilganini tekshiring.")
-asyncio.run(app.run_polling(drop_pending_updates=True))
+
+    app.run_polling(drop_pending_updates=True)
 
 if __name__ == "__main__":
     main()
