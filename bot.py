@@ -26,7 +26,7 @@ logging.basicConfig(
 logger = logging.getLogger("bbloomberg_uz")
 
 # ==================== SOZLAMALAR ====================
-TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
+TELEGRAM_TOKEN = "TELEGRAM_TOKEN" or os.getenv("TELEGRAM_BOT_TOKEN")
 CHANNEL_ID = os.getenv("CHANNEL_ID") or "@bbloomberg_uz"
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 FINNHUB_API_KEY = os.getenv("FINNHUB_API_KEY")
