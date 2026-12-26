@@ -26,10 +26,10 @@ logging.basicConfig(
 logger = logging.getLogger("bbloomberg_uz")
 
 # ==================== SOZLAMALAR ====================
-TELEGRAM_TOKEN = "TELEGRAM_TOKEN" or os.getenv("TELEGRAM_BOT_TOKEN")
-CHANNEL_ID = os.getenv("CHANNEL_ID") or "@bbloomberg_uz"
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-FINNHUB_API_KEY = os.getenv("FINNHUB_API_KEY")
+TELEGRAM_TOKEN = (os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN") or "").strip()
+CHANNEL_ID = (os.getenv("CHANNEL_ID") or "@bbloomberg_uz").strip()
+GEMINI_API_KEY = (os.getenv("GEMINI_API_KEY") or "").strip()
+FINNHUB_API_KEY = (os.getenv("FINNHUB_API_KEY") or "").strip()
 
 BRAND_NAME = "bbloomberg_uz"
 TASHKENT_TZ = pytz.timezone("Asia/Tashkent")
@@ -350,9 +350,12 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 def main():
     if not TELEGRAM_TOKEN:
-        raise ValueError("TELEGRAM_TOKEN topilmadi!")
+        raise ValueError("TELEGRAM_BOT_TOKEN topilmadi! Render Environment Variables-ga kiriting.")
 
     threading.Thread(target=run_health_server, daemon=True).start()
+
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
 
     app = Application.builder().token(TELEGRAM_TOKEN).build()
     app.add_handler(CommandHandler("start", cmd_start))
@@ -362,12 +365,8 @@ def main():
     else:
         logger.warning("JobQueue faol emas! python-telegram-bot[job-queue] o'rnatilganini tekshiring.")
 
-    app.run_polling()
-if __name__ == '__main__':
-    import asyncio
-    try:
-        app.run_polling()
-    except RuntimeError:
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        loop.run_until_complete(app.run_polling())
+    logger.info("Bot polling rejimida ishga tushmoqda...")
+    app.run_polling(drop_pending_updates=True)
+
+if __name__ == "__main__":
+    main()
