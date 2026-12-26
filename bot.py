@@ -1,7 +1,10 @@
 import os
 import io
+import json
+import html
 import asyncio
 import threading
+import textwrap
 import xml.etree.ElementTree as ET
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
@@ -12,6 +15,7 @@ import yfinance as yf
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from matplotlib.patches import FancyBboxPatch
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes
 
@@ -25,27 +29,61 @@ BRAND_NAME = "bbloomberg_uz"
 TASHKENT_TZ = pytz.timezone("Asia/Tashkent")
 WATCHLIST = ["NVDA", "AAPL", "TSM", "AVGO", "AMD", "MSFT", "PLTR"]
 
+# Bir nechta manbalar (Reuters bilan cheklanmaydi)
 DEFAULT_RSS_FEEDS = [
+    ("Bloomberg", "https://news.google.com/rss/search?q=site:bloomberg.com&hl=en-US&gl=US&ceid=US:en"),
+    ("WSJ", "https://feeds.a.dj.com/rss/RSSMarketsMain.xml"),
     ("Yahoo Finance", "https://feeds.finance.yahoo.com/rss/2.0/headline?s=NVDA,AAPL,MSFT,TSM,AMD,AVGO,PLTR&region=US&lang=en-US"),
-    ("CNBC Markets", "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=10000664"),
+    ("CNBC", "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=10000664"),
     ("MarketWatch", "https://feeds.content.dowjones.io/public/rss/mw_realtimeheadlines"),
+    ("Reuters", "https://news.google.com/rss/search?q=site:reuters.com/markets&hl=en-US&gl=US&ceid=US:en"),
 ]
 
 EXTRA_FEEDS = [u.strip() for u in os.getenv("NEWS_RSS_URLS", "").split(",") if u.strip()]
-RSS_FEEDS = DEFAULT_RSS_FEEDS + [(f"Feed{i+1}", u) for i, u in enumerate(EXTRA_FEEDS)]
+RSS_FEEDS = DEFAULT_RSS_FEEDS + [(f"News{i+1}", u) for i, u in enumerate(EXTRA_FEEDS)]
 
 POLL_INTERVAL_SEC = int(os.getenv("POLL_INTERVAL_SEC", "120"))
+SEEN_FILE = "seen_news.json"
+MAX_SEEN = 3000
 
-SEEN_LINKS = set()
-MAX_SEEN = 2000
+# ==================== TAKRORLANMASLIK (FAYLGA SAQLASH) ====================
+def load_seen() -> set:
+    if os.path.exists(SEEN_FILE):
+        try:
+            with open(SEEN_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, list):
+                    return set(data)
+        except Exception:
+            pass
+    return set()
 
-# ==================== HEALTH CHECK (RENDER UCHUN) ====================
+def save_seen(seen_set: set):
+    try:
+        items = list(seen_set)[-MAX_SEEN:]
+        with open(SEEN_FILE, "w", encoding="utf-8") as f:
+            json.dump(items, f, ensure_ascii=False)
+    except Exception:
+        pass
+
+SEEN_LINKS = load_seen()
+
+def remember_key(key: str) -> bool:
+    if not key or key in SEEN_LINKS:
+        return False
+    if len(SEEN_LINKS) >= MAX_SEEN:
+        # Eng eski yarmidan tozalash
+        SEEN_LINKS.clear()
+    SEEN_LINKS.add(key)
+    save_seen(SEEN_LINKS)
+    return True
+
+# ==================== HEALTH CHECK (RENDER) ====================
 class HealthCheckHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
         self.wfile.write(b"OK")
-
     def log_message(self, format, *args):
         pass
 
@@ -58,21 +96,12 @@ def run_health_server():
 def get_tashkent_time() -> str:
     return datetime.now(TASHKENT_TZ).strftime("%d.%m.%Y | %H:%M (Toshkent)")
 
-def remember_key(key: str) -> bool:
-    if key in SEEN_LINKS:
-        return False
-    if len(SEEN_LINKS) >= MAX_SEEN:
-        SEEN_LINKS.clear()
-    SEEN_LINKS.add(key)
-    return True
-
 def extract_rss_image(item: ET.Element) -> str:
     enclosure = item.find("enclosure")
     if enclosure is not None:
         url = (enclosure.attrib.get("url") or "").strip()
         if url.startswith("http"):
             return url
-
     for elem in item.iter():
         if elem.tag.endswith("content") or elem.tag.endswith("thumbnail"):
             url = (elem.attrib.get("url") or "").strip()
@@ -80,21 +109,80 @@ def extract_rss_image(item: ET.Element) -> str:
                 return url
     return ""
 
-def summarize_with_gemini(source: str, title: str, link: str) -> str:
+def detect_topic_theme(title: str) -> tuple[str, str, str, str]:
+    """Sarlavha mavzusiga qarab rang va kategoriya tanlaydi."""
+    t = title.lower()
+    if any(k in t for k in ["ai", "nvidia", "chip", "semiconductor", "apple", "microsoft", "tech", "tsmc", "amd"]):
+        return "TECH & AI", "#0b132b", "#00d4ff", "#1c2541"
+    if any(k in t for k in ["fed", "rate", "inflation", "powell", "cpi", "gdp", "treasury", "bond", "ecb"]):
+        return "MAKROIQTISODIYOT", "#1b1a2e", "#f59e0b", "#2a2845"
+    if any(k in t for k in ["oil", "gas", "energy", "opec", "brent", "crude"]):
+        return "ENERGETIKA", "#14211a", "#22c55e", "#1f3529"
+    if any(k in t for k in ["gold", "silver", "xau", "commodity", "metal"]):
+        return "OLTIN & XOMASHYO", "#1f1a0d", "#fbbf24", "#332a14"
+    if any(k in t for k in ["bitcoin", "crypto", "ethereum", "btc", "eth"]):
+        return "KRIPTOVALYUTA", "#1a1026", "#a855f7", "#2b1940"
+    if any(k in t for k in ["bank", "earnings", "profit", "revenue", "ipo", "dividend", "merger"]):
+        return "KORPORATIV", "#0f172a", "#38bdf8", "#1e293b"
+    return "MOLIYA & BOZOR", "#0e1117", "#10b981", "#1a2230"
+
+def generate_themed_image(title: str, source: str) -> io.BytesIO | None:
+    """Asl rasm bo'lmaganda, mavzuga mos dizayn bilan kartochka yaratadi."""
+    try:
+        category, bg_color, accent_color, card_color = detect_topic_theme(title)
+
+        fig, ax = plt.subplots(figsize=(10, 5.2), facecolor=bg_color)
+        ax.set_facecolor(bg_color)
+        ax.set_xlim(0, 10)
+        ax.set_ylim(0, 5.2)
+        ax.axis("off")
+
+        # Asosiy fon kartochka
+        card = FancyBboxPatch(
+            (0.4, 0.4), 9.2, 4.4,
+            boxstyle="round,pad=0.1,rounding_size=0.25",
+            linewidth=2, edgecolor=accent_color, facecolor=card_color
+        )
+        ax.add_patch(card)
+
+        # Yuqori chap kategoriya yorlig'i
+        badge = FancyBboxPatch(
+            (0.8, 3.85), 3.4, 0.55,
+            boxstyle="round,pad=0.05,rounding_size=0.12",
+            linewidth=0, facecolor=accent_color
+        )
+        ax.add_patch(badge)
+        ax.text(2.5, 4.12, category, color="#0b0f19", fontsize=11, fontweight="bold", ha="center", va="center")
+
+        # Sarlavhani chiroyli o'rash
+        wrapped = "\n".join(textwrap.wrap(title, width=42)[:4])
+        ax.text(0.8, 2.35, wrapped, color="white", fontsize=17, fontweight="bold", ha="left", va="center", linespacing=1.45)
+
+        # Pastki qism: Manba va vaqt
+        ax.text(0.8, 0.85, f"Manba: {source}", color=accent_color, fontsize=12, fontweight="bold", ha="left", va="center")
+        ax.text(9.2, 0.85, f"@{BRAND_NAME}  |  {get_tashkent_time()}", color="#cbd5e1", fontsize=10, ha="right", va="center")
+
+        plt.tight_layout(pad=0.2)
+        buf = io.BytesIO()
+        plt.savefig(buf, format="png", dpi=130, facecolor=bg_color)
+        buf.seek(0)
+        plt.close(fig)
+        return buf
+    except Exception:
+        return None
+
+def summarize_with_gemini(source: str, title: str) -> str:
     if not GEMINI_API_KEY:
-        return f"📰 <b>{source}:</b> {title}\n🔗 {link}"
+        return f"🔹 {title}"
     try:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
         prompt = (
-            "Quyidagi moliyaviy yangilikni o'zbek tilida 1-2 qisqa, aniq jumlada "
-            "Telegram kanal uchun yoz. Bo'rttirma, faqat fakt.\n"
-            f"Manba: {source}\nSarlavha: {title}"
+            "Quyidagi moliyaviy yangilikni o'zbek tilida (lotin yozuvida) 1-2 ta qisqa, aniq va tushunarli jumlada yoz. "
+            "Ortiqcha kirish so'zlarisiz faqat mohiyatini ber.\n"
+            f"Manba: {source}\n"
+            f"Sarlavha: {title}"
         )
-        resp = requests.post(
-            url,
-            json={"contents": [{"parts": [{"text": prompt}]}]},
-            timeout=10,
-        )
+        resp = requests.post(url, json={"contents": [{"parts": [{"text": prompt}]}]}, timeout=12)
         if resp.status_code == 200:
             data = resp.json()
             text = (
@@ -105,12 +193,12 @@ def summarize_with_gemini(source: str, title: str, link: str) -> str:
                 .strip()
             )
             if text:
-                return f"📰 <b>{source}:</b> {text}\n🔗 {link}"
+                return text
     except Exception:
         pass
-    return f"📰 <b>{source}:</b> {title}\n🔗 {link}"
+    return f"🔹 {title}"
 
-# ==================== YANGILIKLARNI YIG'ISH ====================
+# ==================== MA'LUMOT YIG'ISH ====================
 def fetch_finnhub_news() -> list[dict]:
     items = []
     if not FINNHUB_API_KEY:
@@ -119,7 +207,7 @@ def fetch_finnhub_news() -> list[dict]:
         resp = requests.get(
             "https://finnhub.io/api/v1/news",
             params={"category": "general", "token": FINNHUB_API_KEY},
-            timeout=8,
+            timeout=10,
         )
         if resp.status_code == 200 and isinstance(resp.json(), list):
             for row in resp.json()[:15]:
@@ -139,11 +227,11 @@ def fetch_rss_news() -> list[dict]:
     headers = {"User-Agent": "Mozilla/5.0"}
     for source_name, feed_url in RSS_FEEDS:
         try:
-            resp = requests.get(feed_url, headers=headers, timeout=8)
+            resp = requests.get(feed_url, headers=headers, timeout=10)
             if resp.status_code != 200:
                 continue
             root = ET.fromstring(resp.content)
-            for item in root.findall(".//item")[:8]:
+            for item in root.findall(".//item")[:6]:
                 title = (item.findtext("title") or "").strip()
                 link = (item.findtext("link") or "").strip()
                 img_url = extract_rss_image(item)
@@ -154,7 +242,7 @@ def fetch_rss_news() -> list[dict]:
             continue
     return items
 
-# ==================== TEXNIK TAHLIL (BUYRUQ UCHUN) ====================
+# ==================== TEXNIK TAHLIL (/chart) ====================
 def calculate_rsi(series: pd.Series, period: int = 14) -> pd.Series:
     delta = series.diff()
     gain = delta.where(delta > 0, 0.0).rolling(window=period).mean()
@@ -192,52 +280,70 @@ def generate_tech_chart(ticker: str):
     buf.seek(0)
     plt.close(fig)
 
-    caption = f"📊 <b>#{ticker}</b> | Narx: <b>${price:.2f}</b> | RSI(14): <b>{rsi:.1f}</b>\n🕒 {get_tashkent_time()}"
+    caption = f"📊 <b>#{html.escape(ticker)}</b> | Narx: <b>${price:.2f}</b> | RSI(14): <b>{rsi:.1f}</b>\n🕒 {get_tashkent_time()}"
     return buf, caption
 
-# ==================== BOT HANDLERLARI VA LOOP ====================
+# ==================== XAVFSIZ CAPTION YASASH ====================
+def build_safe_caption(summary_text: str, source_name: str, link: str) -> str:
+    safe_src = html.escape(source_name or "Manba")
+    safe_link = html.escape(link.strip(), quote=True) if link else ""
+    footer = f'\n\n🔗 <a href="{safe_link}"><b>Manba: {safe_src}</b></a>' if safe_link.startswith("http") else f"\n\n📌 <b>Manba: {safe_src}</b>"
+
+    max_summary_len = 1000 - len(footer)
+    safe_summary = html.escape(summary_text.strip())
+    if len(safe_summary) > max_summary_len:
+        safe_summary = safe_summary[: max_summary_len - 3].rstrip() + "..."
+    return f"{safe_summary}{footer}"
+
+# ==================== BOT LOGIKASI ====================
 async def poll_news_job(context: ContextTypes.DEFAULT_TYPE):
     if not CHANNEL_ID:
         return
     fresh = fetch_finnhub_news() + fetch_rss_news()
     for entry in fresh[:10]:
-        msg = summarize_with_gemini(entry["source"], entry["title"], entry["link"])
-        footer = f"\n🕒 {get_tashkent_time()} | <b>{BRAND_NAME}</b>"
-        caption = msg + footer
+        source_name = entry["source"]
+        title = entry["title"]
+        link = entry["link"]
         img_url = entry.get("image", "")
 
-        sent = False
+        summary_text = summarize_with_gemini(source_name, title)
+        caption = build_safe_caption(summary_text, source_name, link)
+
+        photo_to_send = None
         if img_url and img_url.startswith("http"):
             try:
+                resp = requests.get(img_url, timeout=6, headers={"User-Agent": "Mozilla/5.0"})
+                if resp.status_code == 200 and resp.headers.get("Content-Type", "").startswith("image"):
+                    photo_to_send = io.BytesIO(resp.content)
+            except Exception:
+                photo_to_send = None
+
+        if not photo_to_send:
+            photo_to_send = generate_themed_image(title, source_name)
+
+        try:
+            if photo_to_send:
                 await context.bot.send_photo(
                     chat_id=CHANNEL_ID,
-                    photo=img_url,
-                    caption=caption[:1024],
+                    photo=photo_to_send,
+                    caption=caption,
                     parse_mode="HTML",
                 )
-                sent = True
-            except Exception:
-                sent = False
-
-        if not sent:
-            try:
+            else:
                 await context.bot.send_message(
                     chat_id=CHANNEL_ID,
                     text=caption,
                     parse_mode="HTML",
-                    disable_web_page_preview=False,
+                    disable_web_page_preview=True,
                 )
-            except Exception:
-                pass
+        except Exception as e:
+            print(f"Yuborishda xato: {e}")
 
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(1.0)
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        f"✅ <b>{BRAND_NAME}</b> ishga tushdi.\n"
-        f"Manbalar: Finnhub + RSS ({len(RSS_FEEDS)} ta)\n"
-        f"Gemini: {'yoqilgan' if GEMINI_API_KEY else 'o‘chiq'}\n"
-        f"Interval: {POLL_INTERVAL_SEC}s",
+        f"✅ <b>@{BRAND_NAME}</b> ishga tushdi. Yangiliklar avtomatik yuboriladi.",
         parse_mode="HTML",
     )
     await poll_news_job(context)
