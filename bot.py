@@ -10,14 +10,12 @@ from http.server import HTTPServer, BaseHTTPRequestHandler
 from datetime import datetime
 import pytz
 import requests
-import pandas as pd
-import yfinance as yf
+from telegram import Update
+from telegram.ext import Application, CommandHandler, ContextTypes
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.patches import FancyBboxPatch
-from telegram import Update
-from telegram.ext import Application, CommandHandler, ContextTypes
 
 # ==================== SOZLAMALAR ====================
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
@@ -27,26 +25,20 @@ FINNHUB_API_KEY = os.getenv("FINNHUB_API_KEY")
 
 BRAND_NAME = "bbloomberg_uz"
 TASHKENT_TZ = pytz.timezone("Asia/Tashkent")
-WATCHLIST = ["NVDA", "AAPL", "TSM", "AVGO", "AMD", "MSFT", "PLTR"]
 
-# Bir nechta manbalar (Reuters bilan cheklanmaydi)
 DEFAULT_RSS_FEEDS = [
-    ("Bloomberg", "https://news.google.com/rss/search?q=site:bloomberg.com&hl=en-US&gl=US&ceid=US:en"),
+    ("Bloomberg", "https://news.google.com/rss/search?q=stock+market+OR+economy+OR+fed+OR+earnings+site:bloomberg.com&hl=en-US&gl=US&ceid=US:en"),
     ("WSJ", "https://feeds.a.dj.com/rss/RSSMarketsMain.xml"),
-    ("Yahoo Finance", "https://feeds.finance.yahoo.com/rss/2.0/headline?s=NVDA,AAPL,MSFT,TSM,AMD,AVGO,PLTR&region=US&lang=en-US"),
+    ("Yahoo Finance", "https://feeds.finance.yahoo.com/rss/2.0/headline?s=NVDA,AAPL,MSFT,TSM,AMD,AVGO,PLTR,SPY,QQQ&region=US&lang=en-US"),
     ("CNBC", "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=10000664"),
     ("MarketWatch", "https://feeds.content.dowjones.io/public/rss/mw_realtimeheadlines"),
-    ("Reuters", "https://news.google.com/rss/search?q=site:reuters.com/markets&hl=en-US&gl=US&ceid=US:en"),
+    ("Reuters", "https://news.google.com/rss/search?q=business+OR+markets+OR+stocks+site:reuters.com&hl=en-US&gl=US&ceid=US:en"),
 ]
 
-EXTRA_FEEDS = [u.strip() for u in os.getenv("NEWS_RSS_URLS", "").split(",") if u.strip()]
-RSS_FEEDS = DEFAULT_RSS_FEEDS + [(f"News{i+1}", u) for i, u in enumerate(EXTRA_FEEDS)]
-
-POLL_INTERVAL_SEC = int(os.getenv("POLL_INTERVAL_SEC", "120"))
 SEEN_FILE = "seen_news.json"
 MAX_SEEN = 3000
 
-# ==================== TAKRORLANMASLIK (FAYLGA SAQLASH) ====================
+# ==================== TAKRORLANMASLIK ====================
 def load_seen() -> set:
     if os.path.exists(SEEN_FILE):
         try:
@@ -72,13 +64,12 @@ def remember_key(key: str) -> bool:
     if not key or key in SEEN_LINKS:
         return False
     if len(SEEN_LINKS) >= MAX_SEEN:
-        # Eng eski yarmidan tozalash
         SEEN_LINKS.clear()
     SEEN_LINKS.add(key)
     save_seen(SEEN_LINKS)
     return True
 
-# ==================== HEALTH CHECK (RENDER) ====================
+# ==================== HEALTH SERVER ====================
 class HealthCheckHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
@@ -94,7 +85,7 @@ def run_health_server():
 
 # ==================== YORDAMCHI FUNKSIYALAR ====================
 def get_tashkent_time() -> str:
-    return datetime.now(TASHKENT_TZ).strftime("%d.%m.%Y | %H:%M (Toshkent)")
+    return datetime.now(TASHKENT_TZ).strftime("%d.%m.%Y | %H:%M")
 
 def extract_rss_image(item: ET.Element) -> str:
     enclosure = item.find("enclosure")
@@ -110,7 +101,6 @@ def extract_rss_image(item: ET.Element) -> str:
     return ""
 
 def detect_topic_theme(title: str) -> tuple[str, str, str, str]:
-    """Sarlavha mavzusiga qarab rang va kategoriya tanlaydi."""
     t = title.lower()
     if any(k in t for k in ["ai", "nvidia", "chip", "semiconductor", "apple", "microsoft", "tech", "tsmc", "amd"]):
         return "TECH & AI", "#0b132b", "#00d4ff", "#1c2541"
@@ -127,7 +117,6 @@ def detect_topic_theme(title: str) -> tuple[str, str, str, str]:
     return "MOLIYA & BOZOR", "#0e1117", "#10b981", "#1a2230"
 
 def generate_themed_image(title: str, source: str) -> io.BytesIO | None:
-    """Asl rasm bo'lmaganda, mavzuga mos dizayn bilan kartochka yaratadi."""
     try:
         category, bg_color, accent_color, card_color = detect_topic_theme(title)
 
@@ -137,7 +126,6 @@ def generate_themed_image(title: str, source: str) -> io.BytesIO | None:
         ax.set_ylim(0, 5.2)
         ax.axis("off")
 
-        # Asosiy fon kartochka
         card = FancyBboxPatch(
             (0.4, 0.4), 9.2, 4.4,
             boxstyle="round,pad=0.1,rounding_size=0.25",
@@ -145,7 +133,6 @@ def generate_themed_image(title: str, source: str) -> io.BytesIO | None:
         )
         ax.add_patch(card)
 
-        # Yuqori chap kategoriya yorlig'i
         badge = FancyBboxPatch(
             (0.8, 3.85), 3.4, 0.55,
             boxstyle="round,pad=0.05,rounding_size=0.12",
@@ -154,11 +141,9 @@ def generate_themed_image(title: str, source: str) -> io.BytesIO | None:
         ax.add_patch(badge)
         ax.text(2.5, 4.12, category, color="#0b0f19", fontsize=11, fontweight="bold", ha="center", va="center")
 
-        # Sarlavhani chiroyli o'rash
         wrapped = "\n".join(textwrap.wrap(title, width=42)[:4])
         ax.text(0.8, 2.35, wrapped, color="white", fontsize=17, fontweight="bold", ha="left", va="center", linespacing=1.45)
 
-        # Pastki qism: Manba va vaqt
         ax.text(0.8, 0.85, f"Manba: {source}", color=accent_color, fontsize=12, fontweight="bold", ha="left", va="center")
         ax.text(9.2, 0.85, f"@{BRAND_NAME}  |  {get_tashkent_time()}", color="#cbd5e1", fontsize=10, ha="right", va="center")
 
@@ -171,6 +156,24 @@ def generate_themed_image(title: str, source: str) -> io.BytesIO | None:
     except Exception:
         return None
 
+def filter_financial_news(title: str) -> bool:
+    ignore_words = [
+        "war", "attack", "kill", "army", "military", "border", "refugee",
+        "election", "politics", "president", "scandal", "crime", "murder",
+        "sport", "football", "movie", "concert", "weather"
+    ]
+    t = title.lower()
+    if any(w in t for w in ignore_words):
+        return False
+
+    finance_keywords = [
+        "stock", "market", "economy", "fed", "rate", "inflation", "earnings",
+        "profit", "revenue", "billion", "million", "invest", "analyst",
+        "wall street", "share", "dividend", "ipo", "tech", "ai", "apple",
+        "microsoft", "nvidia", "gold", "oil", "crypto", "bitcoin", "bank"
+    ]
+    return any(w in t for w in finance_keywords)
+
 def summarize_with_gemini(source: str, title: str) -> str:
     if not GEMINI_API_KEY:
         return f"🔹 {title}"
@@ -178,20 +181,14 @@ def summarize_with_gemini(source: str, title: str) -> str:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
         prompt = (
             "Quyidagi moliyaviy yangilikni o'zbek tilida (lotin yozuvida) 1-2 ta qisqa, aniq va tushunarli jumlada yoz. "
-            "Ortiqcha kirish so'zlarisiz faqat mohiyatini ber.\n"
+            "Faqat bozor, aksiya yoki iqtisodiyotga oid qismini ajratib ko'rsat.\n"
             f"Manba: {source}\n"
             f"Sarlavha: {title}"
         )
-        resp = requests.post(url, json={"contents": [{"parts": [{"text": prompt}]}]}, timeout=12)
+        resp = requests.post(url, json={"contents": [{"parts": [{"text": prompt}]}]}, timeout=10)
         if resp.status_code == 200:
             data = resp.json()
-            text = (
-                data.get("candidates", [{}])[0]
-                .get("content", {})
-                .get("parts", [{}])[0]
-                .get("text", "")
-                .strip()
-            )
+            text = data.get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "").strip()
             if text:
                 return text
     except Exception:
@@ -216,7 +213,7 @@ def fetch_finnhub_news() -> list[dict]:
                 src = str(row.get("source", "Finnhub")).strip()
                 img_url = str(row.get("image", "")).strip()
                 key = str(row.get("id") or link or title)
-                if title and remember_key(key):
+                if title and filter_financial_news(title) and remember_key(key):
                     items.append({"source": src, "title": title, "link": link, "image": img_url})
     except Exception:
         pass
@@ -224,83 +221,47 @@ def fetch_finnhub_news() -> list[dict]:
 
 def fetch_rss_news() -> list[dict]:
     items = []
-    headers = {"User-Agent": "Mozilla/5.0"}
-    for source_name, feed_url in RSS_FEEDS:
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+    for source_name, feed_url in DEFAULT_RSS_FEEDS:
         try:
             resp = requests.get(feed_url, headers=headers, timeout=10)
             if resp.status_code != 200:
                 continue
             root = ET.fromstring(resp.content)
-            for item in root.findall(".//item")[:6]:
+            for item in root.findall(".//item")[:5]:
                 title = (item.findtext("title") or "").strip()
                 link = (item.findtext("link") or "").strip()
+                if not title or not filter_financial_news(title):
+                    continue
                 img_url = extract_rss_image(item)
                 key = link or f"{source_name}:{title}"
-                if title and remember_key(key):
+                if remember_key(key):
                     items.append({"source": source_name, "title": title, "link": link, "image": img_url})
         except Exception:
             continue
     return items
 
-# ==================== TEXNIK TAHLIL (/chart) ====================
-def calculate_rsi(series: pd.Series, period: int = 14) -> pd.Series:
-    delta = series.diff()
-    gain = delta.where(delta > 0, 0.0).rolling(window=period).mean()
-    loss = (-delta.where(delta < 0, 0.0)).rolling(window=period).mean()
-    rs = gain / loss.replace(0, pd.NA)
-    return 100 - (100 / (1 + rs))
-
-def generate_tech_chart(ticker: str):
-    df = yf.download(ticker, period="6mo", interval="1d", progress=False)
-    if df.empty or len(df) < 50:
-        return None, None
-    if isinstance(df.columns, pd.MultiIndex):
-        df.columns = df.columns.get_level_values(0)
-
-    df["EMA20"] = df["Close"].ewm(span=20, adjust=False).mean()
-    df["EMA50"] = df["Close"].ewm(span=50, adjust=False).mean()
-    df["RSI"] = calculate_rsi(df["Close"], 14)
-
-    last = df.iloc[-1]
-    price = float(last["Close"])
-    rsi = float(last["RSI"]) if pd.notna(last["RSI"]) else 50.0
-
-    plot_df = df.tail(90)
-    fig, ax = plt.subplots(figsize=(9, 4.5), facecolor="#0e1117")
-    ax.set_facecolor("#0e1117")
-    ax.plot(plot_df.index, plot_df["Close"], color="#00bfff", label="Close")
-    ax.plot(plot_df.index, plot_df["EMA20"], color="#00ff88", linestyle="--", label="EMA20")
-    ax.plot(plot_df.index, plot_df["EMA50"], color="#ffaa00", linestyle="--", label="EMA50")
-    ax.legend(facecolor="#1a1f2c", labelcolor="white")
-    ax.tick_params(colors="white")
-    plt.tight_layout()
-
-    buf = io.BytesIO()
-    plt.savefig(buf, format="png", dpi=130, facecolor=fig.get_facecolor())
-    buf.seek(0)
-    plt.close(fig)
-
-    caption = f"📊 <b>#{html.escape(ticker)}</b> | Narx: <b>${price:.2f}</b> | RSI(14): <b>{rsi:.1f}</b>\n🕒 {get_tashkent_time()}"
-    return buf, caption
-
 # ==================== XAVFSIZ CAPTION YASASH ====================
 def build_safe_caption(summary_text: str, source_name: str, link: str) -> str:
     safe_src = html.escape(source_name or "Manba")
     safe_link = html.escape(link.strip(), quote=True) if link else ""
-    footer = f'\n\n🔗 <a href="{safe_link}"><b>Manba: {safe_src}</b></a>' if safe_link.startswith("http") else f"\n\n📌 <b>Manba: {safe_src}</b>"
-
+    footer = (
+        f'\n\n🔗 <a href="{safe_link}"><b>Manba: {safe_src}</b></a>'
+        if safe_link.startswith("http")
+        else f"\n\n📌 <b>Manba: {safe_src}</b>"
+    )
     max_summary_len = 1000 - len(footer)
     safe_summary = html.escape(summary_text.strip())
     if len(safe_summary) > max_summary_len:
         safe_summary = safe_summary[: max_summary_len - 3].rstrip() + "..."
     return f"{safe_summary}{footer}"
 
-# ==================== BOT LOGIKASI ====================
+# ==================== BOT ASOSIY QISMI ====================
 async def poll_news_job(context: ContextTypes.DEFAULT_TYPE):
     if not CHANNEL_ID:
         return
     fresh = fetch_finnhub_news() + fetch_rss_news()
-    for entry in fresh[:10]:
+    for entry in fresh[:8]:
         source_name = entry["source"]
         title = entry["title"]
         link = entry["link"]
@@ -312,7 +273,7 @@ async def poll_news_job(context: ContextTypes.DEFAULT_TYPE):
         photo_to_send = None
         if img_url and img_url.startswith("http"):
             try:
-                resp = requests.get(img_url, timeout=6, headers={"User-Agent": "Mozilla/5.0"})
+                resp = requests.get(img_url, timeout=5, headers={"User-Agent": "Mozilla/5.0"})
                 if resp.status_code == 200 and resp.headers.get("Content-Type", "").startswith("image"):
                     photo_to_send = io.BytesIO(resp.content)
             except Exception:
@@ -336,25 +297,14 @@ async def poll_news_job(context: ContextTypes.DEFAULT_TYPE):
                     parse_mode="HTML",
                     disable_web_page_preview=True,
                 )
-        except Exception as e:
-            print(f"Yuborishda xato: {e}")
+        except Exception:
+            pass
 
         await asyncio.sleep(1.0)
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        f"✅ <b>@{BRAND_NAME}</b> ishga tushdi. Yangiliklar avtomatik yuboriladi.",
-        parse_mode="HTML",
-    )
+    await update.message.reply_text(f"✅ @{BRAND_NAME} ishga tushdi.", parse_mode="HTML")
     await poll_news_job(context)
-
-async def cmd_chart(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    ticker = (context.args[0].upper() if context.args else "NVDA")
-    buf, caption = generate_tech_chart(ticker)
-    if buf:
-        await update.message.reply_photo(photo=buf, caption=caption, parse_mode="HTML")
-    else:
-        await update.message.reply_text(f"{ticker} bo‘yicha ma’lumot topilmadi.")
 
 def main():
     if not TELEGRAM_TOKEN:
@@ -364,10 +314,9 @@ def main():
 
     app = Application.builder().token(TELEGRAM_TOKEN).build()
     app.add_handler(CommandHandler("start", cmd_start))
-    app.add_handler(CommandHandler("chart", cmd_chart))
 
     if app.job_queue:
-        app.job_queue.run_repeating(poll_news_job, interval=POLL_INTERVAL_SEC, first=5)
+        app.job_queue.run_repeating(poll_news_job, interval=300, first=5)
 
     app.run_polling(drop_pending_updates=True)
 
