@@ -23,7 +23,7 @@ def clean_env(key: str, default: str | None = None) -> str | None:
 
 
 # ==================== ENV SOZLAMALARI ====================
-TELEGRAM_TOKEN = clean_env("TELEGRAM_TOKEN") or clean_env("TELEGRAM_BOT_TOKEN")
+TELEGRAM_TOKEN = ("TELEGRAM_TOKEN" ("TELEGRAM_BOT_TOKEN")
 CHANNEL_ID = clean_env("CHANNEL_ID", "@bbloomberg_uz")
 GEMINI_API_KEY = clean_env("GEMINI_API_KEY")
 FINNHUB_API_KEY = clean_env("FINNHUB_API_KEY")
