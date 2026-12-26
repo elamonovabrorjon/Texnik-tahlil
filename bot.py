@@ -23,10 +23,11 @@ def clean_env(key: str, default: str | None = None) -> str | None:
 
 
 # ==================== ENV SOZLAMALARI ====================
-TELEGRAM_TOKEN = ("TELEGRAM_TOKEN)" ("TELEGRAM_BOT_TOKEN")
-CHANNEL_ID = clean_env("CHANNEL_ID", "@bbloomberg_uz")
-GEMINI_API_KEY = clean_env("GEMINI_API_KEY")
-FINNHUB_API_KEY = clean_env("FINNHUB_API_KEY")
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
+CHANNEL_ID = os.getenv("CHANNEL_ID") or "@bbloomberg_uz"
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+FINNHUB_API_KEY = os.getenv("FINNHUB_API_KEY")
+
 
 BRAND_NAME = "bbloomberg_uz"
 TASHKENT_TZ = pytz.timezone("Asia/Tashkent")
