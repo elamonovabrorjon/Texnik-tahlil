@@ -361,8 +361,7 @@ def main():
         app.job_queue.run_repeating(poll_news_job, interval=300, first=5)
     else:
         logger.warning("JobQueue faol emas! python-telegram-bot[job-queue] o'rnatilganini tekshiring.")
-
-    app.run_polling(drop_pending_updates=True)
+asyncio.run(app.run_polling(drop_pending_updates=True))
 
 if __name__ == "__main__":
     main()
