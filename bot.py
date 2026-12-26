@@ -12,7 +12,7 @@ from google import genai
 load_dotenv()
 
 # Sozlamalar (.env yoki Render Environment Variables dan olinadi)
-TELEGRAM_TOKEN = os.getenv("8535679705:AAGlvH6Ue8krz38EwwfGyR0RGjPOgsiJKCU", "").strip()
+TELEGRAM_TOKEN = "8535679705:AAGlvH6Ue8krz38EwwfGyR0RGjPOgsiJKCU"
 CHANNEL_ID = os.getenv("CHANNEL_ID", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 FINNHUB_API_KEY = os.getenv("FINNHUB_API_KEY", "").strip()
