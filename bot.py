@@ -1,231 +1,325 @@
-import io
 import os
-import time
-from datetime import datetime, timedelta
-
-import matplotlib.pyplot as plt
+import io
+import threading
+from http.server import HTTPServer, BaseHTTPRequestHandler
+from datetime import datetime, time
 import pytz
 import requests
+import pandas as pd
 import yfinance as yf
-from dotenv import load_dotenv
-from google import genai
-
-load_dotenv()
-
-
-def clean_env(name: str, default: str = "") -> str:
-    val = os.getenv(name, default)
-    return (val or "").strip().strip('"').strip("'")
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from telegram import Update
+from telegram.ext import Application, CommandHandler, ContextTypes
 
 
-TELEGRAM_TOKEN = clean_env("TELEGRAM_TOKEN")
+def clean_env(key: str, default: str | None = None) -> str | None:
+    val = os.getenv(key)
+    if val is None:
+        return default
+    cleaned = val.strip().strip('"').strip("'")
+    return cleaned if cleaned else default
+
+
+# ==================== ENV SOZLAMALARI ====================
+TELEGRAM_TOKEN = clean_env("TELEGRAM_TOKEN") or clean_env("TELEGRAM_BOT_TOKEN")
 CHANNEL_ID = clean_env("CHANNEL_ID", "@bbloomberg_uz")
 GEMINI_API_KEY = clean_env("GEMINI_API_KEY")
 FINNHUB_API_KEY = clean_env("FINNHUB_API_KEY")
 
-ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
+BRAND_NAME = "bbloomberg_uz"
 TASHKENT_TZ = pytz.timezone("Asia/Tashkent")
-SENT_TITLES: set[str] = set()
+WATCHLIST = ["NVDA", "AAPL", "TSM", "AVGO", "AMD", "MSFT", "PLTR"]
 
 
+# ==================== RENDER PORT (HEALTH CHECK) ====================
+class HealthCheckHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"OK")
+
+    def log_message(self, format, *args):
+        pass
+
+
+def run_health_server():
+    port = int(os.environ.get("PORT", 10000))
+    server = HTTPServer(("0.0.0.0", port), HealthCheckHandler)
+    server.serve_forever()
+
+
+# ==================== YORDAMCHI FUNKSIYALAR ====================
 def get_tashkent_time() -> str:
-    return datetime.now(TASHKENT_TZ).strftime("%d.%m.%Y %H:%M")
+    return datetime.now(TASHKENT_TZ).strftime("%d.%m.%Y | %H:%M (Toshkent)")
 
 
-def validate_telegram_token() -> bool:
-    if not TELEGRAM_TOKEN or ":" not in TELEGRAM_TOKEN:
-        print("XATO: TELEGRAM_TOKEN noto'g'ri yoki bo'sh.")
-        return False
-    try:
-        r = requests.get(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getMe", timeout=15)
-        data = r.json()
-        if r.status_code == 200 and data.get("ok"):
-            print("Telegram bot aniqlandi:", data["result"].get("username"))
-            return True
-        print("Telegram getMe xatosi:", r.status_code, data)
-        return False
-    except Exception as e:
-        print("Telegram getMe ulanish xatosi:", e)
-        return False
+def calculate_rsi(series: pd.Series, period: int = 14) -> pd.Series:
+    delta = series.diff()
+    gain = delta.where(delta > 0, 0.0).rolling(window=period).mean()
+    loss = (-delta.where(delta < 0, 0.0)).rolling(window=period).mean()
+    rs = gain / loss.replace(0, pd.NA)
+    return 100 - (100 / (1 + rs))
 
 
-def generate_stock_chart(ticker: str) -> io.BytesIO | None:
-    try:
-        hist = yf.Ticker(ticker).history(period="1mo")
-        if hist.empty or len(hist) < 2:
-            return None
-
-        plt.style.use("dark_background")
-        fig, ax = plt.subplots(figsize=(10, 5))
-
-        color = "#00C853" if hist["Close"].iloc[-1] >= hist["Close"].iloc[0] else "#FF3D00"
-        ax.plot(hist.index, hist["Close"], color=color, linewidth=2.5)
-        ax.fill_between(hist.index, hist["Close"], color=color, alpha=0.15)
-
-        ax.set_title(f"{ticker} — Oxirgi 1 oylik dinamika", fontsize=14, color="white", pad=12)
-        ax.set_ylabel("Narx (USD)", fontsize=11, color="white")
-        ax.grid(True, linestyle="--", alpha=0.25)
-        fig.autofmt_xdate()
-        plt.tight_layout()
-
-        buf = io.BytesIO()
-        plt.savefig(buf, format="png", dpi=150)
-        plt.close(fig)
-        buf.seek(0)
-        return buf
-    except Exception as e:
-        print(f"Grafik chizishda xatolik ({ticker}): {e}")
-        return None
-
-
-def translate_and_analyze(title: str, summary: str, ticker: str) -> tuple[str, str]:
-    fallback_comment = (
-        f"Ushbu xabar {ticker} aksiyasi bo'yicha qisqa va o'rta muddatli "
-        f"savdolarda investorlar e'tiborini kuchaytirishi mumkin."
-    )
-    if not ai_client:
-        return title, fallback_comment
-
-    prompt = (
-        f"Siz professional moliya tahlilchisisiz. Quyidagi yangilikni o'zbek tiliga "
-        f"tarjima qiling va {ticker} uchun 2-3 gaplik qisqa izoh bering.\n"
-        f"Format:\nSARLAVHA: ...\nIZOH: ...\n\n"
-        f"Sarlavha: {title}\nMazmun: {summary}"
-    )
-    try:
-        response = ai_client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=prompt,
-        )
-        text = (response.text or "").strip()
-        if "SARLAVHA:" in text and "IZOH:" in text:
-            head, comment = text.split("IZOH:", 1)
-            uz_title = head.replace("SARLAVHA:", "").strip() or title
-            return uz_title, (comment.strip() or fallback_comment)
-        return title, (text or fallback_comment)
-    except Exception as e:
-        print(f"AI xatolik: {e}")
-        return title, fallback_comment
-
-
-def fetch_finnhub_news(ticker: str) -> dict | None:
+def fetch_finnhub_news_line(ticker: str) -> str | None:
     if not FINNHUB_API_KEY:
         return None
     try:
-        now_tz = datetime.now(TASHKENT_TZ)
-        params = {
-            "symbol": ticker,
-            "from": (now_tz - timedelta(days=2)).strftime("%Y-%m-%d"),
-            "to": now_tz.strftime("%Y-%m-%d"),
-            "token": FINNHUB_API_KEY,
-        }
-        resp = requests.get("https://finnhub.io/api/v1/company-news", params=params, timeout=15)
-        resp.raise_for_status()
+        today = datetime.now(TASHKENT_TZ).strftime("%Y-%m-%d")
+        resp = requests.get(
+            "https://finnhub.io/api/v1/company-news",
+            params={"symbol": ticker, "from": today, "to": today, "token": FINNHUB_API_KEY},
+            timeout=10,
+        )
+        if resp.status_code != 200:
+            return None
         items = resp.json()
-        if not isinstance(items, list) or not items:
-            return None
-        first = items[0]
-        title = (first.get("headline") or "").strip()
-        if not title:
-            return None
-        return {
-            "title": title,
-            "summary": (first.get("summary") or "").strip(),
-            "source": (first.get("source") or "Finnhub").strip(),
-        }
-    except Exception as e:
-        print(f"Finnhub xatolik ({ticker}): {e}")
+        if isinstance(items, list) and items:
+            headline = str(items[0].get("headline", "")).strip()
+            source = str(items[0].get("source", "Finnhub")).strip()
+            if headline:
+                return f"📰 <b>Yangilik ({source}):</b> {headline[:160]}"
+    except Exception:
         return None
+    return None
 
 
-def fetch_yfinance_news(ticker: str) -> dict | None:
+def polish_caption_with_gemini(text: str) -> str:
+    """Ixtiyoriy: GEMINI_API_KEY bor bo'lsa, matnni qisqa tahrirlaydi; bo'lmasa asl matnni qaytaradi."""
+    if not GEMINI_API_KEY:
+        return text
     try:
-        news_list = yf.Ticker(ticker).news
-        if not news_list:
-            return None
-        item = news_list[0]
-        content = item.get("content", item)
-        title = (content.get("title") or "").strip()
-        if not title:
-            return None
-        provider = content.get("provider", {})
-        source = (
-            provider.get("displayName")
-            if isinstance(provider, dict)
-            else item.get("publisher")
-        ) or "Yahoo Finance"
-        return {
-            "title": title,
-            "summary": (content.get("summary") or content.get("description") or "").strip(),
-            "source": str(source).strip(),
-        }
-    except Exception as e:
-        print(f"Yahoo Finance xatolik ({ticker}): {e}")
-        return None
-
-
-def fetch_latest_news(ticker: str) -> dict | None:
-    return fetch_finnhub_news(ticker) or fetch_yfinance_news(ticker)
-
-
-def send_telegram_post(caption: str, image_buf: io.BytesIO | None) -> None:
-    if not TELEGRAM_TOKEN or not CHANNEL_ID:
-        print("TELEGRAM_TOKEN yoki CHANNEL_ID sozlanmagan.")
-        return
-
-    safe_caption = caption[:1020]
-    try:
-        if image_buf:
-            image_buf.seek(0)
-            resp = requests.post(
-                f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendPhoto",
-                data={"chat_id": CHANNEL_ID, "caption": safe_caption, "parse_mode": "HTML"},
-                files={"photo": ("chart.png", image_buf, "image/png")},
-                timeout=30,
-            )
-            if resp.status_code == 200 and resp.json().get("ok"):
-                print("Telegramga rasm bilan yuborildi.")
-                return
-            print("sendPhoto xatosi, matnga o'tilmoqda:", resp.status_code, resp.text)
-
+        url = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"gemini-2.0-flash:generateContent?key={GEMINI_API_KEY}"
+        )
+        prompt = (
+            "Quyidagi Telegram postni HTML teglarini (<b>, <i>) va raqam/manba/bbloomberg_uz "
+            "brendingini o'zgartirmasdan, o'zbek tilida ixcham va ravon qil:\n\n" + text
+        )
         resp = requests.post(
-            f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
-            data={"chat_id": CHANNEL_ID, "text": caption[:4090], "parse_mode": "HTML"},
-            timeout=30,
+            url,
+            json={"contents": [{"parts": [{"text": prompt}]}]},
+            timeout=12,
         )
-        print("Telegram sendMessage javobi:", resp.status_code, resp.text)
-    except Exception as e:
-        print("Telegram yuborishda xatolik:", e)
+        if resp.status_code == 200:
+            data = resp.json()
+            candidates = data.get("candidates") or []
+            parts = (candidates[0].get("content") or {}).get("parts") or []
+            out = (parts[0].get("text") or "").strip()
+            if out and BRAND_NAME in out:
+                return out
+    except Exception:
+        pass
+    return text
 
 
-def run_job() -> None:
-    for ticker in ["AAPL", "TSLA", "NVDA", "MSFT"]:
-        news = fetch_latest_news(ticker)
-        if not news or news["title"] in SENT_TITLES:
-            continue
+# ==================== 1. TEXNIK TAHLIL ====================
+def generate_tech_analysis(ticker: str):
+    df = yf.download(ticker, period="1y", interval="1d", progress=False)
+    if df.empty or len(df) < 50:
+        return None, None
 
-        SENT_TITLES.add(news["title"])
-        uz_title, ai_comment = translate_and_analyze(news["title"], news["summary"], ticker)
-        chart_buf = generate_stock_chart(ticker)
-        current_time = get_tashkent_time()
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
 
-        caption = (
-            f"📊 <b>{uz_title}</b>\n\n"
-            f"🕒 Vaqt: {current_time}\n"
-            f"📰 Manba: {news['source']}\n\n"
-            f"🤖 <b>AI izohi:</b>\n{ai_comment}\n\n"
-            f"Kanal @bbloomberg_uz"
-        )
-        send_telegram_post(caption, chart_buf)
-        time.sleep(5)
+    df["EMA20"] = df["Close"].ewm(span=20, adjust=False).mean()
+    df["EMA50"] = df["Close"].ewm(span=50, adjust=False).mean()
+    df["EMA200"] = df["Close"].ewm(span=200, adjust=False).mean()
+    df["RSI"] = calculate_rsi(df["Close"], 14)
+
+    last = df.iloc[-1]
+    prev = df.iloc[-2]
+    price = float(last["Close"])
+    prev_close = float(prev["Close"])
+    change_pct = ((price - prev_close) / prev_close) * 100 if prev_close else 0.0
+    ema20 = float(last["EMA20"])
+    ema50 = float(last["EMA50"])
+    ema200 = float(last["EMA200"])
+    rsi = float(last["RSI"]) if pd.notna(last["RSI"]) else 50.0
+
+    if price > ema20 > ema50:
+        trend = "KUCHLI O'SISH (Bullish)"
+    elif price < ema20 < ema50:
+        trend = "TUSHISH (Bearish)"
+    else:
+        trend = "KONSOLIDATSIYA"
+
+    plot_df = df.tail(90)
+    fig, (ax1, ax2) = plt.subplots(
+        2, 1, figsize=(10, 6.5), gridspec_kw={"height_ratios": [3, 1]}, facecolor="#0e1117"
+    )
+    for ax in (ax1, ax2):
+        ax.set_facecolor("#0e1117")
+        ax.tick_params(colors="white")
+        ax.grid(color="#2a2e39", linestyle="--", linewidth=0.5)
+        for spine in ax.spines.values():
+            spine.set_color("#2a2e39")
+
+    ax1.plot(plot_df.index, plot_df["Close"], label="Narx", color="#00bfff", linewidth=2)
+    ax1.plot(plot_df.index, plot_df["EMA20"], label="EMA 20", color="#00ff88", linewidth=1.2, linestyle="--")
+    ax1.plot(plot_df.index, plot_df["EMA50"], label="EMA 50", color="#ffaa00", linewidth=1.2, linestyle="--")
+    ax1.plot(plot_df.index, plot_df["EMA200"], label="EMA 200", color="#ff4d4d", linewidth=1.5)
+    ax1.set_title(f"{ticker} (D1) | ${price:.2f} ({change_pct:+.2f}%)", color="white", fontsize=14, fontweight="bold")
+    ax1.legend(loc="upper left", facecolor="#1a1f2c", labelcolor="white")
+
+    ax2.plot(plot_df.index, plot_df["RSI"], color="#c586c0", linewidth=1.5)
+    ax2.axhline(70, color="#ff4d4d", linestyle="--", linewidth=0.8)
+    ax2.axhline(30, color="#00ff88", linestyle="--", linewidth=0.8)
+    ax2.set_ylim(0, 100)
+    ax2.set_ylabel("RSI (14)", color="white")
+
+    now_str = get_tashkent_time()
+    fig.text(0.98, 0.01, f"{BRAND_NAME} | {now_str}", color="#888888", fontsize=9, ha="right")
+    plt.tight_layout()
+
+    buf = io.BytesIO()
+    plt.savefig(buf, format="png", dpi=150, facecolor=fig.get_facecolor())
+    buf.seek(0)
+    plt.close(fig)
+
+    news_line = fetch_finnhub_news_line(ticker)
+    news_block = f"\n{news_line}\n" if news_line else "\n"
+
+    caption = (
+        f"📊 <b>TEXNIK TAHLIL: #{ticker}</b>\n\n"
+        f"💵 <b>Joriy narx:</b> ${price:.2f} ({change_pct:+.2f}%)\n"
+        f"📈 <b>Trend:</b> {trend}\n"
+        f"▫️ EMA 20: ${ema20:.2f} | EMA 50: ${ema50:.2f} | EMA 200: ${ema200:.2f}\n"
+        f"⚡ <b>RSI (14):</b> {rsi:.1f}"
+        f"{news_block}"
+        f"🕒 {now_str}\n"
+        f"📌 Manba: Yahoo Finance{' + Finnhub' if news_line else ''} | <b>{BRAND_NAME}</b>"
+    )
+    caption = polish_caption_with_gemini(caption)
+    return buf, caption
+
+
+# ==================== 2. INSAYDER VA FOND HARAKATI ====================
+def generate_insider_report(ticker: str):
+    stock = yf.Ticker(ticker)
+    try:
+        tx = stock.insider_transactions
+        if tx is None or tx.empty:
+            return None, None
+        tx = tx.head(5)
+    except Exception:
+        return None, None
+
+    now_str = get_tashkent_time()
+    fig, ax = plt.subplots(figsize=(10, 4), facecolor="#0e1117")
+    ax.axis("off")
+    ax.set_title(f"INSAYDER VA FOND HARAKATI — {ticker}", color="white", fontsize=14, fontweight="bold", pad=15)
+
+    rows = []
+    text_lines = []
+    for _, row in tx.iterrows():
+        insider = str(row.get("Insider", "Noma'lum"))[:22]
+        shares = int(row.get("Shares", 0)) if pd.notna(row.get("Shares")) else 0
+        val = float(row.get("Value", 0)) if pd.notna(row.get("Value")) else 0.0
+        txt = str(row.get("Text", "")).lower()
+        is_buy = "purchase" in txt or "buy" in txt
+        action = "🟢 OLISH" if is_buy else "🔴 SOTISH"
+        date_str = str(row.get("Start Date", ""))[:10]
+
+        rows.append([date_str, insider, "OLISH" if is_buy else "SOTISH", f"{shares:,}", f"${val:,.0f}"])
+        text_lines.append(f"{action} | <b>{insider}</b> ({shares:,} dona, ~${val:,.0f}) | {date_str}")
+
+    table = ax.table(
+        cellText=rows,
+        colLabels=["Sana", "Insayder / Fond", "Amal", "Miqdori", "Summa"],
+        loc="center",
+        cellLoc="center",
+    )
+    table.auto_set_font_size(False)
+    table.set_fontsize(10)
+    table.scale(1, 1.8)
+
+    for (i, _), cell in table.get_celld().items():
+        cell.set_edgecolor("#2a2e39")
+        if i == 0:
+            cell.set_facecolor("#1f2937")
+            cell.set_text_props(color="#00bfff", fontweight="bold")
+        else:
+            cell.set_facecolor("#111827")
+            cell.set_text_props(color="white")
+
+    fig.text(0.98, 0.03, f"{BRAND_NAME} | {now_str}", color="#888888", fontsize=9, ha="right")
+    plt.tight_layout()
+
+    buf = io.BytesIO()
+    plt.savefig(buf, format="png", dpi=150, facecolor=fig.get_facecolor())
+    buf.seek(0)
+    plt.close(fig)
+
+    caption = (
+        f"🏛 <b>INSAYDER VA FOND HARAKATI: #{ticker}</b>\n\n"
+        + "\n".join(text_lines)
+        + f"\n\n🕒 {now_str}\n"
+        + f"📌 Manba: SEC EDGAR / Yahoo Finance | <b>{BRAND_NAME}</b>"
+    )
+    return buf, caption
+
+
+# ==================== BUYRUQLAR VA JADVAL ====================
+async def send_daily_briefing(context: ContextTypes.DEFAULT_TYPE):
+    if not CHANNEL_ID:
+        return
+    for ticker in WATCHLIST[:3]:
+        img, caption = generate_tech_analysis(ticker)
+        if img and caption:
+            await context.bot.send_photo(chat_id=CHANNEL_ID, photo=img, caption=caption, parse_mode="HTML")
+        ins_img, ins_caption = generate_insider_report(ticker)
+        if ins_img and ins_caption:
+            await context.bot.send_photo(chat_id=CHANNEL_ID, photo=ins_img, caption=ins_caption, parse_mode="HTML")
+
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        f"✅ <b>{BRAND_NAME}</b> ishga tushdi.\n"
+        "• /tahlil NVDA\n"
+        "• /insider NVDA",
+        parse_mode="HTML",
+    )
+
+
+async def cmd_tahlil(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    ticker = context.args[0].upper() if context.args else "NVDA"
+    img, caption = generate_tech_analysis(ticker)
+    if img:
+        await update.message.reply_photo(photo=img, caption=caption, parse_mode="HTML")
+    else:
+        await update.message.reply_text(f"{ticker} uchun ma'lumot topilmadi.")
+
+
+async def cmd_insider(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    ticker = context.args[0].upper() if context.args else "NVDA"
+    img, caption = generate_insider_report(ticker)
+    if img:
+        await update.message.reply_photo(photo=img, caption=caption, parse_mode="HTML")
+    else:
+        await update.message.reply_text(f"{ticker} uchun insayder bitimlari topilmadi.")
+
+
+def main():
+    if not TELEGRAM_TOKEN:
+        raise ValueError("TELEGRAM_TOKEN topilmadi!")
+
+    threading.Thread(target=run_health_server, daemon=True).start()
+
+    app = Application.builder().token(TELEGRAM_TOKEN).build()
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("tahlil", cmd_tahlil))
+    app.add_handler(CommandHandler("insider", cmd_insider))
+
+    if app.job_queue:
+        app.job_queue.run_daily(send_daily_briefing, time=time(hour=9, minute=0, tzinfo=TASHKENT_TZ))
+        app.job_queue.run_daily(send_daily_briefing, time=time(hour=20, minute=0, tzinfo=TASHKENT_TZ))
+
+    app.run_polling(drop_pending_updates=True)
 
 
 if __name__ == "__main__":
-    print(f"Bot ishga tushdi ({get_tashkent_time()} Toshkent vaqti)...")
-    token_ok = validate_telegram_token()
-    while True:
-        if token_ok:
-            run_job()
-        else:
-            token_ok = validate_telegram_token()
-        time.sleep(3600)
+    main()
