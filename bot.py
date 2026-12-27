@@ -3,6 +3,7 @@ import io
 import re
 import time
 import html
+import hashlib
 import sqlite3
 import logging
 import threading
@@ -45,6 +46,12 @@ DB_LOCK = threading.Lock()
 
 genai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
+SKIP_PHRASES = [
+    "my daughter", "my son", "forever home", "moneyist", "earns $",
+    "lives rent-free", "401(k)", "retirement", "retired", "dear ",
+    "vacation", "recipe", "diet", "exercise", "airfare",
+]
+
 
 def _init_db():
     with DB_LOCK:
@@ -74,7 +81,7 @@ def _is_seen(key: str) -> bool:
 def _mark_seen(keys):
     if not keys:
         return
-    now = datetime.datetime.utcnow().isoformat()
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
     with DB_LOCK:
         conn = sqlite3.connect(DB_PATH)
         try:
@@ -86,7 +93,7 @@ def _mark_seen(keys):
                 """
                 DELETE FROM seen_news
                 WHERE news_key NOT IN (
-                    SELECT news_key FROM seen_news ORDER BY rowid DESC LIMIT 500
+                    SELECT news_key FROM seen_news ORDER BY rowid DESC LIMIT 800
                 )
                 """
             )
@@ -271,9 +278,14 @@ def _clean_html(raw_text):
     return " ".join(text.split())
 
 
-def _normalize_title(title):
-    t = re.sub(r"[^a-z0-9\s]", " ", (title or "").lower())
-    return " ".join(t.split())
+def _news_keys(title: str):
+    words = re.findall(r"[a-z0-9]+", (title or "").lower())
+    prefix = " ".join(words[:7])
+    full = " ".join(words)
+    return (
+        hashlib.sha1(full.encode("utf-8")).hexdigest(),
+        hashlib.sha1(prefix.encode("utf-8")).hexdigest(),
+    )
 
 
 def _fetch_xml(url, timeout=15):
@@ -401,13 +413,16 @@ def get_global_news(limit=3):
                 if t_el is None or not t_el.text:
                     continue
                 title = t_el.text.strip()
-                key = _normalize_title(title)
-                if not key or _is_seen(key):
-                    continue
                 desc = _clean_html(d_el.text) if d_el is not None else ""
+                low = (title + " " + desc).lower()
+                if any(p in low for p in SKIP_PHRASES):
+                    continue
+                full_key, prefix_key = _news_keys(title)
+                if _is_seen(full_key) or _is_seen(prefix_key):
+                    continue
                 items.append(
                     {
-                        "key": key,
+                        "keys": [full_key, prefix_key],
                         "title": title,
                         "desc": desc[:600],
                         "topic": classify_topic(title + " " + desc),
@@ -419,14 +434,15 @@ def get_global_news(limit=3):
         buckets.append(items)
 
     picked = []
-    seen_in_batch = set()
+    seen_prefixes = set()
     idx = 0
     while len(picked) < limit and any(idx < len(b) for b in buckets):
         for b in buckets:
             if idx < len(b):
                 entry = b[idx]
-                if entry["key"] not in seen_in_batch:
-                    seen_in_batch.add(entry["key"])
+                prefix_key = entry["keys"][1]
+                if prefix_key not in seen_prefixes:
+                    seen_prefixes.add(prefix_key)
                     picked.append(entry)
                     if len(picked) >= limit:
                         break
@@ -482,7 +498,7 @@ def continuous_news_worker():
                 include_movers = bool(movers and movers_sig != last_movers)
 
                 now_str = datetime.datetime.now(TZ).strftime("%d.%m.%Y %H:%M")
-                lines = ["<b>GLOBAL MOLIYAVIY DAYJEST v3</b>", f"<i>{now_str} (Toshkent)</i>", ""]
+                lines = ["<b>GLOBAL MOLIYAVIY DAYJEST v3.1</b>", f"<i>{now_str} (Toshkent)</i>", ""]
 
                 if include_movers:
                     lines.append("<b>Bozor harakati:</b>")
@@ -522,7 +538,10 @@ def continuous_news_worker():
                         logger.error("Rasm yuborish xatosi: %s", exc)
 
                 _run_async(_send_channel_text_async(message))
-                _mark_seen([n["key"] for n in news])
+                keys_to_save = []
+                for n in news:
+                    keys_to_save.extend(n["keys"])
+                _mark_seen(keys_to_save)
                 if include_movers:
                     _set_meta("last_movers_sig", movers_sig)
         except Exception as exc:
@@ -534,7 +553,7 @@ _init_db()
 
 if __name__ == "__main__":
     logger.info(
-        "Bot v3 ishga tushmoqda, PORT=%s, ADMIN_ID=%s, TEXT_MODEL=%s, IMAGE_GEN=%s",
+        "Bot v3.1 ishga tushmoqda, PORT=%s, ADMIN_ID=%s, TEXT_MODEL=%s, IMAGE_GEN=%s",
         PORT,
         ADMIN_ID,
         GEMINI_TEXT_MODEL,
