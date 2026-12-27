@@ -55,6 +55,25 @@ def _fetch_xml(url, headers=None, timeout=15):
         return response.read()
 
 
+def extract_source_name(url):
+    u = url.lower()
+    if "cnbc" in u:
+        return "CNBC"
+    if "yahoo" in u:
+        return "Yahoo Finance"
+    if "marketwatch" in u:
+        return "MarketWatch"
+    if "cointelegraph" in u:
+        return "CoinTelegraph"
+    if "wsj" in u or "dowjones" in u:
+        return "Wall Street Journal"
+    if "bloomberg" in u:
+        return "Bloomberg"
+    if "investing" in u:
+        return "Investing.com"
+    return "Moliyaviy yangiliklar"
+
+
 def classify_topic(text):
     t = text.lower()
     if any(w in t for w in ["nvidia", "nvda", "ai", "chip", "semiconductor", "apple", "microsoft", "tesla"]):
@@ -96,6 +115,20 @@ def generate_ai_note(text, context="news"):
     return "Neytral fon: bozor yangi tasdiq kutmoqda."
 
 
+def generate_news_purpose(text):
+    """Yangilikning yozilishdan ko'zlangan asosiy maqsadini o'zbekcha qisqacha tushuntiradi."""
+    t = text.lower()
+    if any(w in t for w in ["nvidia", "ai", "chip", "tech", "apple", "microsoft"]):
+        return "Ushbu xabar texnologik gigantlarning bozor qiymatiga ta'sir etuvchi omillar va sektordagi innovatsion o'zgarishlarni yoritish uchun taqdim etilgan."
+    if any(w in t for w in ["fed", "rate", "inflation", "cpi", "powell"]):
+        return "Maqsad Markaziy bankning pul-kredit siyosati o'zgarishlari va ularning foiz stavkalariga hamda inflyatsiyaga ta'sirini investorlarga yetkazishdir."
+    if any(w in t for w in ["bitcoin", "crypto", "etf", "sec"]):
+        return "Ushbu material kripto-aktivlar bozoridagi institutsional oqimlar va regulyativ qarorlarning investorlar kayfiyatiga ta'sirini tahlil qiladi."
+    if any(w in t for w in ["war", "oil", "geopolit", "sanction", "middle east"]):
+        return "Asosiy maqsad geosiyosiy tarangliklarning global ta'minot zanjiri va xomashyo (neft, oltin) narxlariga bo'lgan xavfini baholashdan iborat."
+    return "Ushbu xabar umumiy bozor tendensiyalari va investorlar e'tibor qaratishi lozim bo'lgan muhim korporativ yoki iqtisodiy voqealarni yoritadi."
+
+
 def _wrap_text(text, max_chars):
     words = text.split()
     lines, line = [], ""
@@ -111,7 +144,6 @@ def _wrap_text(text, max_chars):
 
 
 def create_insider_card(title, summary, ai_note):
-    """Faqat SEC Form 4 insayder savdolari uchun rasm; footer ramka ichida sig'adi."""
     width, height = 1080, 560
     img = Image.new("RGB", (width, height), color=(15, 23, 42))
     draw = ImageDraw.Draw(img)
@@ -207,8 +239,9 @@ def get_global_news(limit=6):
                 title_elem = item.find("title")
                 if title_elem is not None and title_elem.text:
                     title = title_elem.text.strip()
+                    source_name = extract_source_name(url)
                     if not any(n["title"] == title for n in news):
-                        news.append({"title": title, "topic": classify_topic(title)})
+                        news.append({"title": title, "topic": classify_topic(title), "source": source_name})
                 if len(news) >= limit:
                     break
         except Exception as exc:
@@ -304,9 +337,15 @@ def job_news_and_movers(force=False):
             for n in news:
                 safe_title = html.escape(n["title"])
                 safe_topic = html.escape(n["topic"])
+                safe_source = html.escape(n["source"])
+                purpose = generate_news_purpose(n["title"])
                 ai_note = generate_ai_note(n["title"], context="news")
-                lines.append(f"• [{safe_topic}] <b>{safe_title}</b>")
-                lines.append(f"  AI izoh: {html.escape(ai_note)}")
+                
+                lines.append(f"• [{safe_topic}]")
+                lines.append(f"  <i>{safe_title}</i>")
+                lines.append(f"  <b>Maqsadi:</b> {purpose}")
+                lines.append(f"  <b>AI izoh:</b> {html.escape(ai_note)}")
+                lines.append(f"  <i>Manba: {safe_source}</i>")
                 lines.append("")
 
         lines.append(f"<b>{CHANNEL_FOOTER}</b>")
