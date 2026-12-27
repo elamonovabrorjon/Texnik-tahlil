@@ -15,7 +15,7 @@ import yfinance as yf
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 from flask import Flask
 from telegram.ext import ApplicationBuilder
 
@@ -133,6 +133,21 @@ def call_llm(prompt, retries=2):
         time.sleep(2)
     return ""
 
+def translate_my_memory(text, source="en", target="uz"):
+    try:
+        r = requests.get(
+            "https://api.mymemory.translated.net/get",
+            params={"q": text[:500], "langpair": f"{source}|{target}"},
+            timeout=12,
+        )
+        data = r.json()
+        translated = clean_html(data.get("responseData", {}).get("translatedText", ""))
+        if translated and "MYMEMORY WARNING" not in translated.upper():
+            return translated
+    except Exception as e:
+        logging.warning(f"MyMemory error: {e}")
+    return ""
+
 def summarize_english_news(title, desc):
     raw = f"{title}. {desc}".strip()
     prompt = (
@@ -140,7 +155,7 @@ def summarize_english_news(title, desc):
         "No intro text, no markdown.\n\n" + raw[:1000]
     )
     res = call_llm(prompt)
-    return res if res else title[:220]
+    return res if res else raw[:260]
 
 def translate_summary_to_uzbek(eng_text):
     prompt = (
@@ -148,9 +163,9 @@ def translate_summary_to_uzbek(eng_text):
         "for a Telegram finance channel. Return ONLY the Uzbek translation.\n\n" + eng_text[:1000]
     )
     res = call_llm(prompt)
-    if not res or res.strip().lower() == eng_text.strip().lower():
-        return ""
-    return res
+    if res and res.strip().lower() != eng_text.strip().lower():
+        return res
+    return translate_my_memory(eng_text, "en", "uz")
 
 def generate_market_impact_analysis(title, desc):
     raw = f"{title}. {desc}".strip()
@@ -175,6 +190,53 @@ def _bytes_to_jpeg(raw_bytes):
     img = img.resize((1280, 720), Image.Resampling.LANCZOS)
     out = io.BytesIO()
     img.save(out, format="JPEG", quality=92)
+    return out.getvalue()
+
+def add_timestamp_to_image(raw_bytes, timestamp_str):
+    img = Image.open(io.BytesIO(raw_bytes)).convert("RGBA")
+    img = img.resize((1280, 720), Image.Resampling.LANCZOS)
+
+    overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+
+    font = None
+    for font_path in [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "DejaVuSans-Bold.ttf",
+        "arialbd.ttf",
+    ]:
+        try:
+            font = ImageFont.truetype(font_path, 26)
+            break
+        except Exception:
+            continue
+    if font is None:
+        font = ImageFont.load_default()
+
+    text = f" {timestamp_str} "
+    bbox = draw.textbbox((0, 0), text, font=font)
+    text_w = bbox[2] - bbox[0]
+    text_h = bbox[3] - bbox[1]
+
+    margin = 24
+    pad_x, pad_y = 14, 10
+    x1 = img.width - margin - text_w - pad_x * 2
+    y1 = margin
+    x2 = img.width - margin
+    y2 = margin + text_h + pad_y * 2
+
+    draw.rounded_rectangle(
+        [x1, y1, x2, y2],
+        radius=12,
+        fill=(15, 23, 42, 215),
+        outline=(56, 189, 248, 255),
+        width=2
+    )
+    draw.text((x1 + pad_x, y1 + pad_y - bbox[1]), text, font=font, fill=(255, 255, 255, 255))
+
+    combined = Image.alpha_composite(img, overlay).convert("RGB")
+    out = io.BytesIO()
+    combined.save(out, format="JPEG", quality=92)
     return out.getvalue()
 
 def fetch_pixabay_photo_bytes(query_str):
@@ -204,6 +266,44 @@ def fetch_pixabay_photo_bytes(query_str):
             return _bytes_to_jpeg(img_resp.content)
     except Exception as e:
         logging.warning(f"Pixabay image error: {e}")
+    return None
+
+def fetch_wikimedia_photo_bytes(query_str):
+    try:
+        r = requests.get(
+            "https://commons.wikimedia.org/w/api.php",
+            params={
+                "action": "query",
+                "generator": "search",
+                "gsrsearch": f"filetype:bitmap {query_str}",
+                "gsrnamespace": "6",
+                "gsrlimit": "8",
+                "prop": "imageinfo",
+                "iiprop": "url",
+                "format": "json",
+            },
+            headers={"User-Agent": "BloombergUzbBot/1.0 (contact@example.com)"},
+            timeout=12,
+        )
+        pages = r.json().get("query", {}).get("pages", {})
+        urls = []
+        for p in pages.values():
+            info = p.get("imageinfo", [])
+            if info and info[0].get("url"):
+                u = info[0]["url"]
+                if u.lower().endswith((".jpg", ".jpeg", ".png")):
+                    urls.append(u)
+        if not urls:
+            return None
+        img_resp = requests.get(
+            np.random.choice(urls),
+            headers={"User-Agent": "BloombergUzbBot/1.0 (contact@example.com)"},
+            timeout=15,
+        )
+        if img_resp.status_code == 200:
+            return _bytes_to_jpeg(img_resp.content)
+    except Exception as e:
+        logging.warning(f"Wikimedia image error: {e}")
     return None
 
 def fetch_openverse_photo_bytes(query_str):
@@ -268,12 +368,17 @@ def fetch_photo_bytes(query_str, title, source, category, timestamp_str):
     photo = fetch_pixabay_photo_bytes(query_str)
     if photo:
         logging.info("Photo source: Pixabay")
-        return photo
+        return add_timestamp_to_image(photo, timestamp_str)
+
+    photo = fetch_wikimedia_photo_bytes(query_str)
+    if photo:
+        logging.info("Photo source: Wikimedia")
+        return add_timestamp_to_image(photo, timestamp_str)
 
     photo = fetch_openverse_photo_bytes(query_str)
     if photo:
         logging.info("Photo source: Openverse")
-        return photo
+        return add_timestamp_to_image(photo, timestamp_str)
 
     logging.info("Photo source: matplotlib clean card fallback")
     return generate_clean_news_card(title, source, category, timestamp_str)
@@ -349,7 +454,7 @@ async def continuous_news_worker():
                         await app.bot.send_photo(
                             chat_id=CHANNEL_ID,
                             photo=img_bytes,
-                            caption=f"🕒 *{escape_md(get_tashkent_time())}*\n\n📊 *Daily Market Dashboard*",
+                            caption="📊 *Daily Market Dashboard*",
                             parse_mode='Markdown'
                         )
                         last_dashboard_update = now_ts
@@ -372,8 +477,7 @@ async def continuous_news_worker():
                     query = "bitcoin trading chart" if art['category'] == 'crypto' else "wall street stock market"
                     photo_bytes = fetch_photo_bytes(query, art['title'], art['source'], art['category'], ts_str)
 
-                    parts = [f"🕒 *{escape_md(ts_str)}*"]
-                    parts.append(f"🇬🇧 *EN:* {escape_md(eng_summary)}")
+                    parts = [f"🇬🇧 *EN:* {escape_md(eng_summary)}"]
                     if uz_summary:
                         parts.append(f"🇺🇿 *UZ:* {escape_md(uz_summary)}")
                     if ai_analysis:
@@ -390,7 +494,7 @@ async def continuous_news_worker():
                         else:
                             await app.bot.send_photo(
                                 chat_id=CHANNEL_ID, photo=photo_bytes,
-                                caption=f"🕒 *{escape_md(ts_str)}*\n🔗 Manba: {escape_md(art['source'])}",
+                                caption=f"🔗 Manba: {escape_md(art['source'])}",
                                 parse_mode='Markdown'
                             )
                             await app.bot.send_message(
