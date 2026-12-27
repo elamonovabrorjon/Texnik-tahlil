@@ -1,9 +1,7 @@
-python-telegram-bot>=20.0
-Flask
+python-telegram-bot
 requests
 numpy
-pandas
 yfinance
 matplotlib
+Flask
 pytz
-APScheduler
