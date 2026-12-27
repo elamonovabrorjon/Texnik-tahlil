@@ -304,19 +304,20 @@ def classify_topic(text):
 
 def explain_news_with_gemini(title, desc, topic):
     fallback = {
-        "title_uz": title,
-        "summary": desc[:260] if desc else "Tafsilotlar manbada keltirilgan.",
-        "ai_note": "Bozor ishtirokchilari ushbu xabarning narxlar va risklarga ta'sirini baholamoqda.",
+        "title_uz": "Global moliyaviy yangilik (tarjima kutilmoqda)",
+        "summary": "Manbadan yangi xabar keldi; batafsil ma'lumot keyingi yangilanishda aniqlashtiriladi.",
+        "ai_note": "Bozor ishtirokchilari ushbu xabarning narxlar, foyda kutilmalari va risklarga ta'sirini baholamoqda.",
     }
     if not genai_client:
         return fallback
 
     prompt = (
-        "Quyidagi moliyaviy yangilikni o'zbek tilida (lotin) tabiiy va aniq qilib tarjima qil "
-        "hamda investorlar uchun 1 gaplik izoh yoz.\n"
+        "Sen moliyaviy muharrirsan. Quyidagi inglizcha xabarni o'zbek tilida (lotin alifbosida) "
+        "to'liq va tabiiy tarjima qil hamda investorlar uchun qisqa, amaliy izoh yoz. "
+        "Inglizcha so'zlarni qoldirma (faqat rasmiy ticker yoki brend nomlari mumkin).\n"
+        f"Kategoriya: {topic}\n"
         f"Sarlavha: {title}\n"
-        f"Matn: {desc}\n"
-        f"Kategoriya: {topic}\n\n"
+        f"Matn: {desc}\n\n"
         "FAQAT 3 qator qaytar:\n"
         "SARLAVHA: ...\n"
         "MAZMUH: ...\n"
@@ -330,16 +331,16 @@ def explain_news_with_gemini(title, desc, topic):
         raw = (resp.text or "").strip()
         out = {"title_uz": "", "summary": "", "ai_note": ""}
         for line in raw.splitlines():
-            up = line.upper().strip()
+            clean_line = line.strip().lstrip("-*• ").strip()
+            up = clean_line.upper()
             if up.startswith(("SARLAVHA:", "TITLE:")):
-                out["title_uz"] = line.split(":", 1)[1].strip()
+                out["title_uz"] = clean_line.split(":", 1)[1].strip()
             elif up.startswith(("MAZMUH:", "MAZMUNI:", "QISQACHA:")):
-                out["summary"] = line.split(":", 1)[1].strip()
+                out["summary"] = clean_line.split(":", 1)[1].strip()
             elif up.startswith(("IZOH:", "TAHLIL:", "AI IZOH:")):
-                out["ai_note"] = line.split(":", 1)[1].strip()
+                out["ai_note"] = clean_line.split(":", 1)[1].strip()
 
-        if out["summary"]:
-            out["title_uz"] = out["title_uz"] or fallback["title_uz"]
+        if out["title_uz"] and out["summary"]:
             out["ai_note"] = out["ai_note"] or fallback["ai_note"]
             return out
     except Exception as exc:
