@@ -19,8 +19,8 @@ logging.basicConfig(
     level=logging.INFO
 )
 
-BOT_TOKEN = os.getenv('TELEGRAM_BOT_TOKEN')
-CHANNEL_ID = os.getenv('CHANNEL_ID')
+BOT_TOKEN = 'TELEGRAM_BOT_TOKEN'
+CHANNEL_ID = 'CHANNEL_ID'
 PEXELS_API_KEY = os.getenv('PEXELS_API_KEY')
 FINNHUB_API_KEY = os.getenv('FINNHUB_API_KEY')
 
