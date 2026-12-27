@@ -32,8 +32,8 @@ app = Flask(__name__)
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 CHANNEL_ID = os.getenv("CHANNEL_ID", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_TEXT_MODEL = os.getenv("GEMINI_TEXT_MODEL", "gemini-2.5-flash").strip()
-GEMINI_IMAGE_MODEL = os.getenv("GEMINI_IMAGE_MODEL", "imagen-3.0-generate-002").strip()
+GEMINI_TEXT_MODEL = os.getenv("GEMINI_TEXT_MODEL", "gemini-3.5-flash-lite").strip()
+GEMINI_IMAGE_MODEL = os.getenv("GEMINI_IMAGE_MODEL", "gemini-3.5-flash-lite").strip()
 PORT = int(os.getenv("PORT", "10000"))
 CHANNEL_FOOTER = "Kanal: @bbloomberg_uz"
 TZ = pytz.timezone("Asia/Tashkent")
@@ -81,7 +81,10 @@ def _clean_html(raw_text):
 
 
 def _fetch_xml(url, headers=None, timeout=15):
-    req_headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+    req_headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+        "Accept": "application/atom+xml,application/xml,text/xml,*/*",
+    }
     if headers:
         req_headers.update(headers)
     req = urllib.request.Request(url, headers=req_headers)
@@ -93,8 +96,6 @@ def extract_source_name(url):
     u = url.lower()
     if "cnbc" in u:
         return "CNBC"
-    if "yahoo" in u:
-        return "Yahoo Finance"
     if "marketwatch" in u:
         return "MarketWatch"
     if "cointelegraph" in u:
@@ -108,17 +109,21 @@ def extract_source_name(url):
     return "Moliyaviy yangiliklar"
 
 
+def _has_word(text, word):
+    return re.search(rf"\b{re.escape(word)}\b", text) is not None
+
+
 def classify_topic(text):
     t = text.lower()
-    if any(w in t for w in ["nvidia", "nvda", "ai", "chip", "semiconductor", "apple", "microsoft", "tesla"]):
+    if any(_has_word(t, w) for w in ["nvidia", "nvda", "ai", "chip", "semiconductor", "apple", "microsoft", "tesla"]):
         return "Aksiya / Texnologiya"
-    if any(w in t for w in ["etf", "fund", "blackrock", "vanguard", "inflow", "outflow"]):
+    if any(_has_word(t, w) for w in ["etf", "fund", "blackrock", "vanguard", "inflow", "outflow"]):
         return "ETF"
-    if any(w in t for w in ["bitcoin", "btc", "crypto", "ethereum", "eth", "solana"]):
+    if any(_has_word(t, w) for w in ["bitcoin", "btc", "crypto", "ethereum", "eth", "solana"]):
         return "Kripto"
-    if any(w in t for w in ["war", "sanction", "oil", "iran", "china", "russia", "geopolit", "middle east", "ceasefire"]):
+    if any(_has_word(t, w) for w in ["war", "sanction", "oil", "iran", "china", "russia", "geopolit", "ceasefire"]):
         return "Geosiyosat"
-    if any(w in t for w in ["fed", "rate", "inflation", "powell", "cpi", "ppi", "gdp", "jobs", "payroll", "tariff", "treasury"]):
+    if any(_has_word(t, w) for w in ["fed", "rate", "inflation", "powell", "cpi", "ppi", "gdp", "jobs", "payroll", "tariff", "treasury"]):
         return "Iqtisodiy kalendar / Makro"
     return "Bozor"
 
@@ -133,44 +138,39 @@ def generate_ai_note(text, context="news"):
         return "Diqqat: yirik insayder harakati, tafsilotlarini tekshirish tavsiya etiladi."
 
     if context == "funds":
-        if any(w in t for w in ["13d", "sc 13d"]):
+        if "13d" in t:
             return "Faol ulush (13D): fond kompaniya boshqaruvi yoki strategiyasiga ta'sir ko'rsatishi mumkin."
-        if any(w in t for w in ["13g", "sc 13g"]):
+        if "13g" in t:
             return "Passiv institutsional ulush: yirik fond pozitsiyasini qayd etdi."
         return "Institutsional hisobot: choraklik portfel o'zgarishlari bozor likvidligiga ishora beradi."
 
-    if any(w in t for w in ["nvidia", "nvda", "ai", "chip", "semiconductor"]):
+    if any(_has_word(t, w) for w in ["nvidia", "nvda", "ai", "chip", "semiconductor"]):
         return "AI va yarimo'tkazgichlar sektorida kutilmalar kuchaymoqda, texnologik aksiyalarga ta'siri yuqori."
-    if any(w in t for w in ["etf", "blackrock", "vanguard", "fund"]):
+    if any(_has_word(t, w) for w in ["etf", "blackrock", "vanguard", "fund"]):
         return "Fondlar oqimi: institutsional kirish/chiqish likvidlik va narx impulsini belgilaydi."
-    if any(w in t for w in ["bitcoin", "btc", "crypto", "ethereum", "eth"]):
+    if any(_has_word(t, w) for w in ["bitcoin", "btc", "crypto", "ethereum", "eth"]):
         return "Kripto bozorida volatillik yuqori, likvidatsiya va leverage harakatlariga ehtiyot bo'ling."
-    if any(w in t for w in ["war", "sanction", "oil", "iran", "china", "russia", "geopolit", "middle east"]):
+    if any(_has_word(t, w) for w in ["war", "sanction", "oil", "iran", "china", "russia", "geopolit"]):
         return "Geosiyosiy bosim: neft, oltin va dollar indeksida keskin tebranish ehtimoli bor."
-    if any(w in t for w in ["fed", "rate", "inflation", "powell", "cpi", "tariff", "treasury"]):
+    if any(_has_word(t, w) for w in ["fed", "rate", "inflation", "powell", "cpi", "tariff", "treasury"]):
         return "Makro kalendar: foiz stavkasi va daromadlilik egri chizig'i orqali bozorni qayta baholatadi."
-    if any(w in t for w in ["surge", "jump", "rally", "gain", "beat", "record"]):
-        return "Ijobiy fon: xaridorlar ustunligi saqlanmoqda."
-    if any(w in t for w in ["drop", "fall", "plunge", "miss", "cut", "loss", "crash"]):
-        return "Salbiy fon: risk-off kayfiyati kuchayishi mumkin."
     return "Neytral fon: bozor yangi tasdiq kutmoqda."
 
 
 def generate_news_purpose(text):
     t = text.lower()
-    if any(w in t for w in ["nvidia", "ai", "chip", "tech", "apple", "microsoft"]):
+    if any(_has_word(t, w) for w in ["nvidia", "ai", "chip", "tech", "apple", "microsoft"]):
         return "Texnologik kompaniyalar atrofidagi o'zgarishlar va bozor kutilmalarini yoritish."
-    if any(w in t for w in ["fed", "rate", "inflation", "cpi", "powell"]):
+    if any(_has_word(t, w) for w in ["fed", "rate", "inflation", "cpi", "powell"]):
         return "Markaziy bank siyosati, foiz stavkalari va inflyatsiya signallarini ko'rsatish."
-    if any(w in t for w in ["bitcoin", "crypto", "etf", "sec"]):
+    if any(_has_word(t, w) for w in ["bitcoin", "crypto", "etf", "sec"]):
         return "Institutsional oqimlar va regulyativ qarorlarning kripto/ETF bozoriga ta'sirini baholash."
-    if any(w in t for w in ["war", "oil", "geopolit", "sanction", "middle east"]):
+    if any(_has_word(t, w) for w in ["war", "oil", "geopolit", "sanction"]):
         return "Geosiyosiy risklarning neft, oltin va global savdoga ta'sirini ko'rsatish."
     return "Global bozordagi muhim voqea va investorlar e'tibor qaratishi kerak bo'lgan nuqtani ko'rsatish."
 
 
 def explain_news_with_gemini(title, desc, topic):
-    """Yangilikning to'liq mazmuni, maqsadi va bozor tahlilini o'zbek tilida qaytaradi."""
     fallback_summary = desc[:260] if desc else "Tafsilotlar manbada keltirilgan."
     if not genai_client:
         return {
@@ -184,10 +184,10 @@ def explain_news_with_gemini(title, desc, topic):
         f"Sarlavha: {title}\n"
         f"Qisqa matn: {desc}\n"
         f"Kategoriya: {topic}\n\n"
-        "Javobni FAQAT quyidagi 3 qator formatda qaytar (boshqa hech qanday gap, belgi yoki inglizcha jumla qo'shma):\n"
-        "MAZMUH: [Yangilik aynan nima haqida? Kim nima qildi, qanday raqam/fakt bor? 2-3 gap]\n"
-        "MAQSAD: [Bu xabar investor uchun nima uchun muhim? 1 gap]\n"
-        "TAHLIL: [Bozor, aksiya, ETF, neft, oltin yoki kriptoga qanday ta'sir qilishi mumkin? 1-2 gap]"
+        "Javobni FAQAT quyidagi 3 qator formatda qaytar:\n"
+        "MAZMUH: [Yangilik aynan nima haqida? 2-3 gap]\n"
+        "MAQSAD: [Investor uchun nima uchun muhim? 1 gap]\n"
+        "TAHLIL: [Bozor, aksiya, ETF, neft, oltin yoki kriptoga ta'siri? 1-2 gap]"
     )
 
     try:
@@ -230,24 +230,26 @@ def generate_gemini_news_image(title, topic):
     prompt = (
         f"Editorial documentary photograph for a financial news story about: {title}. "
         f"Category: {topic}. Realistic lighting, authentic real-world scene, clean composition. "
-        "Strict rules: NO candlestick charts, NO trading graphs, NO stock tickers, NO neon sci-fi effects, "
-        "NO text overlays, NO watermarks, NO logos."
+        "NO candlestick charts, NO trading graphs, NO stock tickers, NO text overlays, NO watermarks, NO logos."
     )
     try:
-        result = genai_client.models.generate_images(
+        resp = genai_client.models.generate_content(
             model=GEMINI_IMAGE_MODEL,
-            prompt=prompt,
-            config=types.GenerateImagesConfig(
-                number_of_images=1,
-                output_mime_type="image/jpeg",
-                aspect_ratio="16:9",
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                response_modalities=["IMAGE"],
             ),
         )
-        if result.generated_images:
-            img_bytes = result.generated_images[0].image.image_bytes
-            buf = io.BytesIO(img_bytes)
-            buf.seek(0)
-            return buf
+        candidates = getattr(resp, "candidates", None) or []
+        for cand in candidates:
+            content = getattr(cand, "content", None)
+            parts = getattr(content, "parts", None) or []
+            for part in parts:
+                inline = getattr(part, "inline_data", None)
+                if inline and getattr(inline, "data", None):
+                    buf = io.BytesIO(inline.data)
+                    buf.seek(0)
+                    return buf
     except Exception as exc:
         logger.error("Gemini rasm yaratish xatosi: %s", exc)
     return None
@@ -329,7 +331,7 @@ def _is_meaningful_insider(title, summary):
 def get_sec_insider_trades(limit=2):
     feed_url = (
         "https://www.sec.gov/cgi-bin/browse-edgar"
-        "?action=getcurrent&type=4&company=&dateb=&owner=only&start=0&count=25&output=atom"
+        "?action=getcurrent&type=4&owner=only&start=0&count=25&output=atom"
     )
     trades = []
     try:
@@ -357,7 +359,6 @@ def get_sec_insider_trades(limit=2):
 
 
 def get_sec_fund_filings(limit=3):
-    """SEC EDGAR'dan 13F-HR, SC 13D va SC 13G fond hisobotlarini oladi."""
     forms = ["13F-HR", "SC 13D", "SC 13G"]
     filings = []
     ns = {"atom": "http://www.w3.org/2005/Atom"}
@@ -367,7 +368,7 @@ def get_sec_fund_filings(limit=3):
             break
         feed_url = (
             "https://www.sec.gov/cgi-bin/browse-edgar"
-            f"?action=getcurrent&type={urllib.parse.quote(form)}&company=&dateb=&owner=include&start=0&count=20&output=atom"
+            f"?action=getcurrent&type={urllib.parse.quote(form)}&owner=include&start=0&count=20&output=atom"
         )
         try:
             xml_data = _fetch_xml(feed_url, headers={"User-Agent": SEC_USER_AGENT})
@@ -399,15 +400,15 @@ def get_sec_fund_filings(limit=3):
 def get_global_news(limit=6):
     rss_urls = [
         "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrll0133&id=10000664",
-        "https://finance.yahoo.com/news/rssindex",
-        "https://www.marketwatch.com/rss/topstories",
         "https://cointelegraph.com/rss",
         "https://feeds.content.dowjones.io/public/rss/mw_marketpulse",
+        "https://www.marketwatch.com/rss/topstories",
     ]
     skip_words = [
         "my daughter", "my son", "forever home", "moneyist",
         "i'm no warren buffett", "i’m no warren buffett",
-        "live rent-free", "retirement", "dear "
+        "retired", "retirement", "live rent-free", "dear ",
+        "flight", "airfare", "spring-break", "vacation", "travel"
     ]
     news = []
     for url in rss_urls:
@@ -423,7 +424,7 @@ def get_global_news(limit=6):
                     continue
                 title = title_elem.text.strip()
                 desc = _clean_html(desc_elem.text) if desc_elem is not None else ""
-                t_low = title.lower()
+                t_low = (title + " " + desc).lower()
                 if any(w in t_low for w in skip_words):
                     continue
                 source_name = extract_source_name(url)
