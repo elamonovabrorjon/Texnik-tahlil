@@ -21,7 +21,7 @@ from telegram.ext import Application, CommandHandler, ContextTypes
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib.patches import FancyBboxPatch, Circle
+from matplotlib.patches import FancyBboxPatch
 
 # ==================== LOGLASH ====================
 logging.basicConfig(
@@ -47,8 +47,29 @@ DEFAULT_RSS_FEEDS = [
     ("Reuters", "https://news.google.com/rss/search?q=business+OR+markets+OR+stocks+OR+crypto+site:reuters.com&hl=en-US&gl=US&ceid=US:en"),
 ]
 
-# Kun bo'yicha almashinadigan aksiyalar (faqat NVDA emas)
-TECH_ROTATION = ["NVDA", "AAPL", "MSFT", "TSLA", "AMZN", "META", "GOOGL", "AMD", "AVGO", "PLTR"]
+# Kalit so'z -> aniq ticker (faqat matnda uchraganda ishlaydi)
+ENTITY_TICKER_MAP = [
+    (r"\bnvidia\b|\bnvda\b", "NVDA"),
+    (r"\bapple\b|\baapl\b|\biphone\b", "AAPL"),
+    (r"\bmicrosoft\b|\bmsft\b|\bcopilot\b", "MSFT"),
+    (r"\btesla\b|\btsla\b", "TSLA"),
+    (r"\bamazon\b|\bamzn\b|\baws\b", "AMZN"),
+    (r"\bmeta\b|\binstagram\b|\bwhatsapp\b", "META"),
+    (r"\bgoogle\b|\balphabet\b|\bgoogl\b", "GOOGL"),
+    (r"\bamd\b|\bradeon\b", "AMD"),
+    (r"\bbroadcom\b|\bavgo\b", "AVGO"),
+    (r"\bpalantir\b|\bpltr\b", "PLTR"),
+    (r"\btsmc\b|\btaiwan semiconductor\b", "TSM"),
+    (r"\bcoinbase\b|\bcoin\b", "COIN"),
+    (r"\bmicrostrategy\b|\bmstr\b", "MSTR"),
+    (r"\bbitcoin\b|\bbtc\b", "BTC-USD"),
+    (r"\bethereum\b|\beth\b", "ETH-USD"),
+    (r"\bsolana\b|\bsol\b", "SOL-USD"),
+    (r"\bgold\b|\bxau\b", "GLD"),
+    (r"\boil\b|\bbrent\b|\bcrude\b|\bwti\b", "USO"),
+    (r"\bnasdaq\b|\bqqq\b", "QQQ"),
+    (r"\bs&p\s*500\b|\bspy\b", "SPY"),
+]
 
 SEEN_FILE = "seen_news.json"
 MAX_SEEN = 3000
@@ -124,14 +145,19 @@ def extract_rss_image(item: ET.Element) -> str:
                 return url
     return ""
 
-# ==================== TEXNIK TAHLIL VA INSAYDERLAR ====================
-def get_rotating_ticker(title: str) -> str:
-    t = title.upper()
-    for tk in TECH_ROTATION:
-        if re.search(rf"\b{tk}\b", t):
-            return tk
-    day_idx = datetime.now(TASHKENT_TZ).timetuple().tm_yday % len(TECH_ROTATION)
-    return TECH_ROTATION[day_idx]
+# ==================== ANIQ TICKER VA TEXNIK TAHLIL ====================
+def detect_matched_ticker(text: str) -> str | None:
+    """Faqat yangilik matnida aniq uchragan aktivni qaytaradi; bo'lmasa None."""
+    low = (text or "").lower()
+    for pattern, symbol in ENTITY_TICKER_MAP:
+        if re.search(pattern, low):
+            return symbol
+    return None
+
+def is_equity_symbol(symbol: str | None) -> bool:
+    if not symbol:
+        return False
+    return not symbol.endswith("-USD") and symbol not in {"GLD", "USO", "QQQ", "SPY"}
 
 def get_technical_series(ticker_symbol: str) -> dict | None:
     try:
@@ -169,8 +195,8 @@ def get_technical_series(ticker_symbol: str) -> dict | None:
         logger.warning("yfinance xato [%s]: %s", ticker_symbol, exc)
         return None
 
-def fetch_finnhub_insider_summary(symbol: str) -> str:
-    if not FINNHUB_API_KEY:
+def fetch_finnhub_insider_summary(symbol: str | None) -> str:
+    if not FINNHUB_API_KEY or not is_equity_symbol(symbol):
         return ""
     try:
         resp = requests.get(
@@ -193,7 +219,7 @@ def fetch_finnhub_insider_summary(symbol: str) -> str:
 
 # ==================== MAVZUGA MOS VIZUAL ====================
 def detect_topic_theme(title: str) -> dict:
-    t = title.lower()
+    t = (title or "").lower()
     if any(k in t for k in ["bitcoin", "btc", "crypto", "ethereum", "eth", "solana", "sol", "coinbase", "xrp"]):
         return {"tag": "CRYPTO", "bg": "#140d24", "card": "#23163d", "accent": "#a855f7"}
     if any(k in t for k in ["tesla", "ev", "musk"]):
@@ -210,58 +236,59 @@ def detect_topic_theme(title: str) -> dict:
         return {"tag": "GOLD", "bg": "#1e1808", "card": "#362b0e", "accent": "#fbbf24"}
     return {"tag": "MARKETS", "bg": "#0d1117", "card": "#161d29", "accent": "#10b981"}
 
-def generate_tech_chart_image(title: str, source: str) -> io.BytesIO | None:
+def generate_tech_chart_image(title: str, description: str, source: str) -> io.BytesIO | None:
+    """Faqat matnda aniq topilgan aktiv uchun EMA/RSI chizadi; aks holda None qaytaradi."""
+    symbol = detect_matched_ticker(f"{title} {description}")
+    if not symbol:
+        return None
+    tech = get_technical_series(symbol)
+    if tech is None:
+        return None
+
     try:
         theme = detect_topic_theme(title)
-        symbol = get_rotating_ticker(title)
-        tech = get_technical_series(symbol)
-
         fig = plt.figure(figsize=(10, 6.0), facecolor=theme["bg"])
-        gs = fig.add_gridspec(3, 1, height_ratios=[1.1, 2.8, 1.3], hspace=0.28, left=0.07, right=0.95, top=0.92, bottom=0.10)
+        gs = fig.add_gridspec(
+            3, 1, height_ratios=[1.1, 2.8, 1.3],
+            hspace=0.28, left=0.07, right=0.95, top=0.92, bottom=0.10
+        )
 
-        # Header panel
         ax_top = fig.add_subplot(gs[0])
         ax_top.set_facecolor(theme["card"])
         ax_top.set_xlim(0, 10)
         ax_top.set_ylim(0, 2)
         ax_top.axis("off")
-        ax_top.add_patch(FancyBboxPatch((0.1, 0.25), 2.1, 1.4, boxstyle="round,pad=0.05,rounding_size=0.2", linewidth=0, facecolor=theme["accent"]))
-        ax_top.text(1.15, 0.95, f"{theme['tag']} | {symbol}", color="#080c10", fontsize=10.5, fontweight="bold", ha="center", va="center")
-        wrapped = "\n".join(textwrap.wrap(title, width=56)[:2])
-        ax_top.text(2.45, 0.95, wrapped, color="white", fontsize=11.5, fontweight="bold", ha="left", va="center")
+        ax_top.add_patch(
+            FancyBboxPatch(
+                (0.1, 0.25), 2.3, 1.4,
+                boxstyle="round,pad=0.05,rounding_size=0.2",
+                linewidth=0, facecolor=theme["accent"]
+            )
+        )
+        ax_top.text(1.25, 0.95, f"{theme['tag']} | {symbol}", color="#080c10", fontsize=10, fontweight="bold", ha="center", va="center")
+        wrapped = "\n".join(textwrap.wrap(title, width=54)[:2])
+        ax_top.text(2.6, 0.95, wrapped, color="white", fontsize=11.5, fontweight="bold", ha="left", va="center")
 
-        # Price + EMA panel
         ax_p = fig.add_subplot(gs[1])
         ax_p.set_facecolor(theme["card"])
         ax_rsi = fig.add_subplot(gs[2], sharex=ax_p)
         ax_rsi.set_facecolor(theme["card"])
 
-        if tech is not None:
-            idx = np.arange(len(tech["close"]))
-            ax_p.plot(idx, tech["close"].values, color="white", lw=2.0, label=f"{symbol} Close (${tech['price']})")
-            ax_p.plot(idx, tech["ema20"].values, color=theme["accent"], lw=1.6, linestyle="--", label=f"EMA20 (${tech['ema20_val']})")
-            ax_p.plot(idx, tech["ema50"].values, color="#f97316", lw=1.4, label="EMA50")
-            ax_p.legend(loc="upper left", frameon=False, labelcolor="white", fontsize=8.5, ncol=3)
-            ax_p.tick_params(colors="#94a3b8", labelsize=8)
-            ax_p.grid(alpha=0.15, color="#cbd5e1")
+        idx = np.arange(len(tech["close"]))
+        ax_p.plot(idx, tech["close"].values, color="white", lw=2.0, label=f"{symbol} Close (${tech['price']})")
+        ax_p.plot(idx, tech["ema20"].values, color=theme["accent"], lw=1.6, linestyle="--", label=f"EMA20 (${tech['ema20_val']})")
+        ax_p.plot(idx, tech["ema50"].values, color="#f97316", lw=1.4, label="EMA50")
+        ax_p.legend(loc="upper left", frameon=False, labelcolor="white", fontsize=8.5, ncol=3)
+        ax_p.tick_params(colors="#94a3b8", labelsize=8)
+        ax_p.grid(alpha=0.15, color="#cbd5e1")
 
-            r_vals = tech["rsi"].values
-            ax_rsi.plot(idx, r_vals, color="#c084fc", lw=1.8, label=f"RSI(14): {tech['rsi_val']} ({tech['trend']})")
-            ax_rsi.axhline(70, color="#ef4444", lw=0.9, linestyle=":")
-            ax_rsi.axhline(30, color="#22c55e", lw=0.9, linestyle=":")
-            ax_rsi.set_ylim(15, 85)
-            ax_rsi.legend(loc="upper left", frameon=False, labelcolor="white", fontsize=8.5)
-            ax_rsi.tick_params(colors="#94a3b8", labelsize=8)
-            ax_rsi.grid(alpha=0.15, color="#cbd5e1")
-        else:
-            seed = int(hashlib.md5(title.encode("utf-8")).hexdigest()[:8], 16)
-            rng = np.random.default_rng(seed)
-            x = np.arange(30)
-            y = 100 + rng.normal(0.2, 1.1, size=30).cumsum()
-            ax_p.plot(x, y, color=theme["accent"], lw=2.2)
-            ax_p.set_title(f"{symbol} fallback trend", color="white", fontsize=9)
-            ax_rsi.plot(x, np.clip(50 + rng.normal(0, 8, size=30).cumsum(), 20, 80), color="#c084fc", lw=1.6)
-            ax_rsi.set_ylim(15, 85)
+        ax_rsi.plot(idx, tech["rsi"].values, color="#c084fc", lw=1.8, label=f"RSI(14): {tech['rsi_val']} ({tech['trend']})")
+        ax_rsi.axhline(70, color="#ef4444", lw=0.9, linestyle=":")
+        ax_rsi.axhline(30, color="#22c55e", lw=0.9, linestyle=":")
+        ax_rsi.set_ylim(15, 85)
+        ax_rsi.legend(loc="upper left", frameon=False, labelcolor="white", fontsize=8.5)
+        ax_rsi.tick_params(colors="#94a3b8", labelsize=8)
+        ax_rsi.grid(alpha=0.15, color="#cbd5e1")
 
         fig.text(0.07, 0.03, f"Source: {source}  |  @{BRAND_NAME}", color=theme["accent"], fontsize=9.5, fontweight="bold")
         fig.text(0.95, 0.03, get_tashkent_time(), color="#94a3b8", fontsize=9, ha="right")
@@ -273,6 +300,60 @@ def generate_tech_chart_image(title: str, source: str) -> io.BytesIO | None:
         return buf
     except Exception as exc:
         logger.warning("Grafik yaratishda xato: %s", exc)
+        return None
+
+def generate_topic_card_image(title: str, source: str) -> io.BytesIO | None:
+    """Konkret ticker bo'lmagan makro/geopolitik/umumiy xabarlar uchun mavzuga mos karta."""
+    try:
+        theme = detect_topic_theme(title)
+        seed = int(hashlib.md5(title.encode("utf-8")).hexdigest()[:8], 16)
+        rng = np.random.default_rng(seed)
+
+        fig, ax = plt.subplots(figsize=(10, 5.2), facecolor=theme["bg"])
+        ax.set_facecolor(theme["bg"])
+        ax.set_xlim(0, 10)
+        ax.set_ylim(0, 5.2)
+        ax.axis("off")
+
+        ax.add_patch(
+            FancyBboxPatch(
+                (0.35, 0.35), 9.3, 4.5,
+                boxstyle="round,pad=0.06,rounding_size=0.22",
+                linewidth=1.6, edgecolor=theme["accent"], facecolor=theme["card"]
+            )
+        )
+        ax.add_patch(
+            FancyBboxPatch(
+                (0.75, 3.95), 2.5, 0.5,
+                boxstyle="round,pad=0.04,rounding_size=0.12",
+                linewidth=0, facecolor=theme["accent"]
+            )
+        )
+        ax.text(2.0, 4.2, theme["tag"], color="#080c10", fontsize=11, fontweight="bold", ha="center", va="center")
+
+        wrapped = "\n".join(textwrap.wrap(title, width=44)[:3])
+        ax.text(0.75, 3.45, wrapped, color="white", fontsize=16, fontweight="bold", ha="left", va="top", linespacing=1.35)
+
+        chart_ax = fig.add_axes([0.08, 0.14, 0.84, 0.25])
+        chart_ax.set_facecolor("none")
+        for spine in chart_ax.spines.values():
+            spine.set_visible(False)
+        chart_ax.tick_params(left=False, bottom=False, labelleft=False, labelbottom=False)
+        x = np.arange(28)
+        y = 100 + rng.normal(0.1, 0.6, size=28).cumsum()
+        chart_ax.plot(x, y, color=theme["accent"], lw=2.4)
+        chart_ax.fill_between(x, y, y.min() - 1.5, color=theme["accent"], alpha=0.18)
+
+        ax.text(0.75, 0.55, f"Source: {source}", color=theme["accent"], fontsize=10.5, fontweight="bold", ha="left", va="center")
+        ax.text(9.25, 0.55, f"@{BRAND_NAME}  |  {get_tashkent_time()}", color="#cbd5e1", fontsize=9.5, ha="right", va="center")
+
+        buf = io.BytesIO()
+        plt.savefig(buf, format="png", dpi=130, facecolor=theme["bg"])
+        buf.seek(0)
+        plt.close(fig)
+        return buf
+    except Exception as exc:
+        logger.warning("Karta yaratishda xato: %s", exc)
         return None
 
 # ==================== FILTR VA GEMINI ====================
@@ -296,7 +377,7 @@ def fallback_uz_comment(source: str, title: str, description: str = "") -> str:
     return f"Qisqa tahlil: {title} ({source})."
 
 def summarize_with_gemini(source: str, title: str, description: str = "") -> tuple[str, str]:
-    symbol = get_rotating_ticker(title)
+    symbol = detect_matched_ticker(f"{title} {description}")
     insider_note = fetch_finnhub_insider_summary(symbol)
 
     if not GEMINI_API_KEY:
@@ -412,7 +493,10 @@ async def poll_news_job(context: ContextTypes.DEFAULT_TYPE):
         en_text, uz_text = await asyncio.to_thread(summarize_with_gemini, source_name, title, description)
         caption = build_caption(source_name, en_text, uz_text, link)
 
-        photo_to_send = await asyncio.to_thread(generate_tech_chart_image, title, source_name)
+        # 1) Avval matnda aniq uchragan aktiv uchun EMA/RSI grafik
+        photo_to_send = await asyncio.to_thread(generate_tech_chart_image, title, description, source_name)
+
+        # 2) Bo'lmasa RSS/Finnhub real rasmi
         if not photo_to_send and img_url and img_url.startswith("http"):
             try:
                 resp = requests.get(img_url, timeout=5, headers={"User-Agent": "Mozilla/5.0"})
@@ -420,6 +504,10 @@ async def poll_news_job(context: ContextTypes.DEFAULT_TYPE):
                     photo_to_send = io.BytesIO(resp.content)
             except Exception:
                 photo_to_send = None
+
+        # 3) Oxirida mavzuga mos karta (Apple/NVDA tiqilmaydi)
+        if not photo_to_send:
+            photo_to_send = await asyncio.to_thread(generate_topic_card_image, title, source_name)
 
         try:
             if photo_to_send:
