@@ -1,4 +1,7 @@
-python-telegram-bot[job-queue]==21.6
-requests==2.32.3
-pytz==2024.2
-matplotlib==3.9.2
+python-telegram-bot[job-queue]>=21.0
+requests>=2.31.0
+pytz>=2024.1
+matplotlib>=3.8.0
+numpy>=1.26.0
+pandas>=2.2.0
+yfinance>=0.2.40
