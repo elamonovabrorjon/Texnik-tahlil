@@ -42,17 +42,15 @@ def clean_html(text):
     text = re.sub(r'<.*?>', '', text)
     return re.sub(r'\s+', ' ', text).strip()
 
-def escape_md(text):
-    if not text:
-        return ""
-    return re.sub(r'([_*`\[])', r'\\\1', text)
+def escape_html(text):
+    return html.escape(str(text or ""), quote=True)
 
 def sanitize_url(url):
     if not url:
         return ""
     url = url.strip()
     if url.startswith(("http://", "https://")):
-        return url.replace(")", "%29")
+        return html.escape(url, quote=True)
     return ""
 
 def get_crypto_news_rss():
@@ -465,8 +463,8 @@ async def continuous_news_worker():
                         await app.bot.send_photo(
                             chat_id=CHANNEL_ID,
                             photo=img_bytes,
-                            caption="📊 *Daily Market Dashboard*\n\nKanal @bbloomberg_uz",
-                            parse_mode='Markdown'
+                            caption="<b>Daily Market Dashboard</b>\n\nKanal @bbloomberg_uz",
+                            parse_mode='HTML'
                         )
                         last_dashboard_update = now_ts
 
@@ -488,45 +486,44 @@ async def continuous_news_worker():
                     query = "bitcoin trading chart" if art['category'] == 'crypto' else "wall street stock market"
                     photo_bytes = fetch_photo_bytes(query, art['title'], art['source'], art['category'], ts_str)
 
-                    eng_part = f"🇬🇧 *English:*\n{escape_md(eng_summary)}"
+                    eng_part = f"<b>EN:</b> {escape_html(eng_summary)}"
                     uz_source = uz_summary if uz_summary else eng_summary
-                    uz_part = f"🇺🇿 *O'zbekcha:*\n{escape_md(uz_source)}"
-                    ai_part = f"🤖 *AI Tahlil:*\n{escape_md(ai_analysis)}" if ai_analysis else "🤖 *AI Tahlil:*\nMa'lumot tahlil qilindi."
+                    uz_part = f"<b>UZ:</b> {escape_html(uz_source)}"
+                    ai_part = f"<b>AI Tahlil:</b>\n{escape_html(ai_analysis)}" if ai_analysis else ""
 
-                    safe_source = escape_md(art['source'])
+                    safe_source = escape_html(art['source'])
                     safe_link = sanitize_url(link)
                     if safe_link:
-                        source_part = f"🔗 *Manba:* [{safe_source}]({safe_link})"
+                        source_part = f'Manba: <a href="{safe_link}">{safe_source}</a>'
                     else:
-                        source_part = f"🔗 *Manba:* {safe_source}"
+                        source_part = f"Manba: {safe_source}"
 
                     channel_footer = "\n\nKanal @bbloomberg_uz"
 
-                    caption = (
-                        f"{eng_part}\n\n━━━━━━━━━━━━━━━━━━━━\n\n"
-                        f"{uz_part}\n\n━━━━━━━━━━━━━━━━━━━━\n\n"
-                        f"{ai_part}\n\n━━━━━━━━━━━━━━━━━━━━\n\n"
-                        f"{source_part}{channel_footer}"
-                    )
+                    parts = [eng_part, uz_part]
+                    if ai_part:
+                        parts.append(ai_part)
+                    parts.append(source_part)
+                    caption = "\n\n".join(parts) + channel_footer
 
                     try:
                         if len(caption) <= 1024:
                             await app.bot.send_photo(
                                 chat_id=CHANNEL_ID, photo=photo_bytes,
-                                caption=caption, parse_mode='Markdown'
+                                caption=caption, parse_mode='HTML'
                             )
                         else:
                             await app.bot.send_photo(
                                 chat_id=CHANNEL_ID, photo=photo_bytes,
                                 caption=source_part + channel_footer,
-                                parse_mode='Markdown'
+                                parse_mode='HTML'
                             )
                             await app.bot.send_message(
                                 chat_id=CHANNEL_ID, text=caption[:4096],
-                                parse_mode='Markdown', disable_web_page_preview=True
+                                parse_mode='HTML', disable_web_page_preview=True
                             )
                         processed_links.add(link)
-                        await asyncio.sleep(5)
+                        await asyncio.sleep(8)
                     except Exception as e:
                         logging.error(f"Telegram send error: {e}")
 
