@@ -304,8 +304,8 @@ def classify_topic(text):
 
 def explain_news_with_gemini(title, desc, topic):
     fallback = {
-        "title_uz": "Global moliyaviy yangilik (tarjima kutilmoqda)",
-        "summary": "Manbadan yangi xabar keldi; batafsil ma'lumot keyingi yangilanishda aniqlashtiriladi.",
+        "title_uz": title,
+        "summary": desc[:260] if desc else "Tafsilotlar manbada keltirilgan.",
         "ai_note": "Bozor ishtirokchilari ushbu xabarning narxlar, foyda kutilmalari va risklarga ta'sirini baholamoqda.",
     }
     if not genai_client:
@@ -400,7 +400,8 @@ def fetch_and_post_single_news():
     analysis = explain_news_with_gemini(item["title"], item["desc"], item["topic"])
 
     lines = [
-        f"<b>• {html.escape(analysis['title_uz'])}</b>\n",
+        f"<b>EN: {html.escape(item['title'])}</b>\n",
+        f"<b>UZ: {html.escape(analysis['title_uz'])}</b>\n",
         f"<b>[{html.escape(item['topic'])}] Qisqacha:</b> {html.escape(analysis['summary'])}",
         f"<b>Izoh:</b> {html.escape(analysis['ai_note'])}",
         f"\n<i>Manba: {html.escape(item['source'])}</i>\n",
@@ -427,3 +428,4 @@ if __name__ == "__main__":
     logger.info("Bot v5 ishga tushmoqda, PORT=%s, ADMIN_ID=%s", PORT, ADMIN_ID)
     threading.Thread(target=continuous_news_worker, daemon=True).start()
     app.run(host="0.0.0.0", port=PORT)
+
