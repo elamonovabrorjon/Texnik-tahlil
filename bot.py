@@ -16,6 +16,8 @@ from flask import Flask
 from telegram import Bot
 from telegram.constants import ParseMode
 from apscheduler.schedulers.background import BackgroundScheduler
+from google import genai
+from google.genai import types
 
 logging.basicConfig(
     level=logging.INFO,
@@ -27,6 +29,8 @@ app = Flask(__name__)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 CHANNEL_ID = os.getenv("CHANNEL_ID", "").strip()
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_IMAGE_MODEL = os.getenv("GEMINI_IMAGE_MODEL", "imagen-3.0-generate-002").strip()
 PORT = int(os.getenv("PORT", "10000"))
 CHANNEL_FOOTER = "Kanal: @bbloomberg_uz"
 TZ = pytz.timezone("Asia/Tashkent")
@@ -39,6 +43,8 @@ SEC_USER_AGENT = os.getenv(
 LAST_NEWS_HASH = ""
 LAST_SEC_HASH = ""
 _JOB_LOCK = threading.Lock()
+
+genai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
 
 @app.route("/")
@@ -116,17 +122,47 @@ def generate_ai_note(text, context="news"):
 
 
 def generate_news_purpose(text):
-    """Yangilikning yozilishdan ko'zlangan asosiy maqsadini o'zbekcha qisqacha tushuntiradi."""
     t = text.lower()
     if any(w in t for w in ["nvidia", "ai", "chip", "tech", "apple", "microsoft"]):
-        return "Ushbu xabar texnologik gigantlarning bozor qiymatiga ta'sir etuvchi omillar va sektordagi innovatsion o'zgarishlarni yoritish uchun taqdim etilgan."
+        return "Texnologik kompaniyalar atrofidagi o'zgarishlar va bozor kutilmalarini yoritish."
     if any(w in t for w in ["fed", "rate", "inflation", "cpi", "powell"]):
-        return "Maqsad Markaziy bankning pul-kredit siyosati o'zgarishlari va ularning foiz stavkalariga hamda inflyatsiyaga ta'sirini investorlarga yetkazishdir."
+        return "Markaziy bank siyosati, foiz stavkalari va inflyatsiya signallarini ko'rsatish."
     if any(w in t for w in ["bitcoin", "crypto", "etf", "sec"]):
-        return "Ushbu material kripto-aktivlar bozoridagi institutsional oqimlar va regulyativ qarorlarning investorlar kayfiyatiga ta'sirini tahlil qiladi."
+        return "Institutsional oqimlar va regulyativ qarorlarning kripto/ETF bozoriga ta'sirini baholash."
     if any(w in t for w in ["war", "oil", "geopolit", "sanction", "middle east"]):
-        return "Asosiy maqsad geosiyosiy tarangliklarning global ta'minot zanjiri va xomashyo (neft, oltin) narxlariga bo'lgan xavfini baholashdan iborat."
-    return "Ushbu xabar umumiy bozor tendensiyalari va investorlar e'tibor qaratishi lozim bo'lgan muhim korporativ yoki iqtisodiy voqealarni yoritadi."
+        return "Geosiyosiy risklarning neft, oltin va global savdoga ta'sirini ko'rsatish."
+    return "Global bozordagi muhim voqea va investorlar e'tibor qaratishi kerak bo'lgan nuqtani ko'rsatish."
+
+
+def generate_gemini_news_image(title, topic):
+    """Gemini API orqali yangilik mavzusiga mos realistik rasm yaratadi."""
+    if not genai_client:
+        return None
+
+    prompt = (
+        f"Editorial documentary photograph for a financial news story about: {title}. "
+        f"Category: {topic}. Realistic lighting, authentic real-world scene, clean composition. "
+        "Strict rules: NO candlestick charts, NO trading graphs, NO stock tickers, NO neon sci-fi effects, "
+        "NO text overlays, NO watermarks, NO logos."
+    )
+    try:
+        result = genai_client.models.generate_images(
+            model=GEMINI_IMAGE_MODEL,
+            prompt=prompt,
+            config=types.GenerateImagesConfig(
+                number_of_images=1,
+                output_mime_type="image/jpeg",
+                aspect_ratio="16:9",
+            ),
+        )
+        if result.generated_images:
+            img_bytes = result.generated_images[0].image.image_bytes
+            buf = io.BytesIO(img_bytes)
+            buf.seek(0)
+            return buf
+    except Exception as exc:
+        logger.error("Gemini rasm yaratish xatosi: %s", exc)
+    return None
 
 
 def _wrap_text(text, max_chars):
@@ -165,13 +201,13 @@ def create_insider_card(title, summary, ai_note):
     y = 132
     for line in _wrap_text(title, 56)[:3]:
         draw.text((48, y), line, font=font_body, fill=(248, 250, 252))
-        y += 32
+        y += 34
 
     if summary:
         y += 10
         for line in _wrap_text(summary, 62)[:3]:
             draw.text((48, y), line, font=font_body, fill=(203, 213, 225))
-            y += 30
+            y += 32
 
     y = max(y + 16, 330)
     for line in _wrap_text("AI izoh: " + ai_note, 62)[:2]:
@@ -313,7 +349,7 @@ def job_news_and_movers(force=False):
             logger.error("BOT_TOKEN yoki CHANNEL_ID sozlanmagan.")
             return
 
-        news = get_global_news(limit=5)
+        news = get_global_news(limit=3)
         movers = get_market_movers()
         if not news and not movers:
             return
@@ -335,29 +371,45 @@ def job_news_and_movers(force=False):
         if news:
             lines.append("<b>Asosiy yangiliklar:</b>")
             for n in news:
+                title_words = n["title"].split()
+                eng_header = " ".join(title_words[:12]) + ("..." if len(title_words) > 12 else "")
                 safe_title = html.escape(n["title"])
                 safe_topic = html.escape(n["topic"])
                 safe_source = html.escape(n["source"])
                 purpose = generate_news_purpose(n["title"])
                 ai_note = generate_ai_note(n["title"], context="news")
-                
-                lines.append(f"• [{safe_topic}]")
-                lines.append(f"  <i>{safe_title}</i>")
-                lines.append(f"  <b>Maqsadi:</b> {purpose}")
+
+                lines.append(f"• <i>{html.escape(eng_header)}</i>")
+                lines.append(f"  [{safe_topic}] {safe_title}")
+                lines.append(f"  <b>Maqsadi:</b> {html.escape(purpose)}")
                 lines.append(f"  <b>AI izoh:</b> {html.escape(ai_note)}")
                 lines.append(f"  <i>Manba: {safe_source}</i>")
                 lines.append("")
 
         lines.append(f"<b>{CHANNEL_FOOTER}</b>")
-        message = "\n".join(lines).strip()
+        message = "\n".join(lines).strip()[:4090]
 
         msg_hash = hashlib.md5(message.encode("utf-8")).hexdigest()
         if not force and msg_hash == LAST_NEWS_HASH:
             return
 
+        # Eng asosiy yangilikka mos rasmni Gemini orqali yaratib yuborish
+        lead = news[0] if news else {"title": "Global financial markets", "topic": "Bozor"}
+        img_buf = generate_gemini_news_image(lead["title"], lead["topic"])
+        if img_buf:
+            short_caption = (
+                f"<b>{html.escape(lead['title'][:220])}</b>\n"
+                f"<b>Maqsadi:</b> {html.escape(generate_news_purpose(lead['title']))}\n"
+                f"<b>AI izoh:</b> {html.escape(generate_ai_note(lead['title']))}\n"
+                f"<i>Manba: {html.escape(lead['source'])}</i>\n"
+                f"<b>{CHANNEL_FOOTER}</b>"
+            )[:1020]
+            asyncio.run(_send_photo(img_buf, short_caption))
+            time.sleep(1)
+
         asyncio.run(_send_text(message))
         LAST_NEWS_HASH = msg_hash
-        logger.info("Matnli yangiliklar kanalga yuborildi.")
+        logger.info("Yangiliklar va rasm kanalga yuborildi.")
     except Exception as exc:
         logger.error("job_news_and_movers xatosi: %s", exc)
     finally:
@@ -389,7 +441,7 @@ def job_insider_trades(force=False):
             f"• {html.escape(t['title'])}\n\n"
             f"<b>AI izoh:</b> {html.escape(ai_note)}\n\n"
             f"<b>{CHANNEL_FOOTER}</b>"
-        )
+        )[:1020]
 
         asyncio.run(_send_photo(card, caption))
         LAST_SEC_HASH = raw_hash
