@@ -1,5 +1,6 @@
 import os
 import io
+import re
 import json
 import html
 import asyncio
@@ -97,6 +98,13 @@ def run_health_server():
 def get_tashkent_time() -> str:
     return datetime.now(TASHKENT_TZ).strftime("%d.%m.%Y | %H:%M")
 
+def clean_html(raw_text: str) -> str:
+    if not raw_text:
+        return ""
+    text = re.sub(r"<[^>]+>", " ", raw_text)
+    text = html.unescape(text)
+    return re.sub(r"\s+", " ", text).strip()
+
 def extract_rss_image(item: ET.Element) -> str:
     enclosure = item.find("enclosure")
     if enclosure is not None:
@@ -181,42 +189,47 @@ def filter_financial_news(title: str) -> bool:
         "stock", "market", "economy", "fed", "rate", "inflation", "earnings",
         "profit", "revenue", "billion", "million", "invest", "analyst",
         "wall street", "share", "dividend", "ipo", "tech", "ai", "apple",
-        "microsoft", "nvidia", "gold", "oil", "crypto", "bitcoin", "bank"
+        "microsoft", "nvidia", "gold", "oil", "crypto", "bitcoin", "bank",
+        "futures", "nasdaq", "s&p", "dow", "treasury", "bond"
     ]
     return any(w in t for w in finance_keywords)
 
-def fallback_uz_comment(source: str, title: str) -> str:
-    category, _, _, _ = detect_topic_theme(title)
-    return (
-        f"{category} yo'nalishidagi yangilik ({source}). "
-        "Batafsil raqamlar va bozor reaksiyasi uchun manba havolasini ko'ring."
-    )
+def fallback_uz_comment(source: str, title: str, description: str = "") -> str:
+    if description:
+        short = description[:260].rstrip()
+        if len(description) > 260:
+            short += "..."
+        return short
+    return f"{title} ({source})"
 
-def summarize_with_gemini(source: str, title: str) -> str:
+def summarize_with_gemini(source: str, title: str, description: str = "") -> str:
     if not GEMINI_API_KEY:
-        logger.warning("GEMINI_API_KEY topilmadi, zaxira izoh ishlatilmoqda")
-        return fallback_uz_comment(source, title)
+        logger.warning("GEMINI_API_KEY topilmadi, xom mazmun ishlatilmoqda")
+        return fallback_uz_comment(source, title, description)
 
     try:
         url = (
             "https://generativelanguage.googleapis.com/v1beta/models/"
             f"gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
         )
+        context_block = f"\nQisqacha matn: {description}" if description else ""
         prompt = (
-            "Ushbu moliyaviy yangilikning mohiyatini o'zbek tilida (lotin yozuvida) "
-            "1-2 ta qisqa, aniq va investorlar uchun tushunarli jumlada izohla. "
-            "Kirish so'zlari yozma, faqat izohning o'zini ber.\n"
+            "Quyidagi moliyaviy yangilikning ichidagi asosiy mazmunni o'zbek tilida (lotin yozuvida) "
+            "2-3 ta qisqa, aniq va tushunarli gap bilan tushuntirib ber. "
+            "Hech qachon 'Makroiqtisodiyot yo'nalishidagi yangilik' yoki 'Tech va AI yangiligi' kabi "
+            "umumiy gaplar yozma. Aynan nima bo'lgani, qanday sabab yoki raqam borligini va bozorga "
+            "qanday ta'sir qilishini yoz. Kirish so'zlari kerak emas.\n"
             f"Manba: {source}\n"
-            f"Sarlavha: {title}"
+            f"Sarlavha: {title}{context_block}"
         )
         resp = requests.post(
             url,
             json={"contents": [{"parts": [{"text": prompt}]}]},
-            timeout=15,
+            timeout=20,
         )
         if resp.status_code != 200:
-            logger.warning("Gemini API xato (%s): %s", resp.status_code, resp.text[:200])
-            return fallback_uz_comment(source, title)
+            logger.warning("Gemini API xato (%s): %s", resp.status_code, resp.text[:250])
+            return fallback_uz_comment(source, title, description)
 
         data = resp.json()
         parts = (
@@ -225,10 +238,10 @@ def summarize_with_gemini(source: str, title: str) -> str:
             .get("parts", [])
         )
         text = " ".join(p.get("text", "").strip() for p in parts if p.get("text")).strip()
-        return text or fallback_uz_comment(source, title)
+        return text or fallback_uz_comment(source, title, description)
     except Exception as exc:
         logger.warning("Gemini so'rovida istisno: %s", exc)
-        return fallback_uz_comment(source, title)
+        return fallback_uz_comment(source, title, description)
 
 def build_caption(source_name: str, title: str, summary_text: str, link: str) -> str:
     safe_title = html.escape(title.strip())
@@ -264,12 +277,19 @@ def fetch_finnhub_news() -> list[dict]:
         if resp.status_code == 200 and isinstance(resp.json(), list):
             for row in resp.json()[:15]:
                 title = str(row.get("headline", "")).strip()
+                desc = clean_html(str(row.get("summary", "")).strip())
                 link = str(row.get("url", "")).strip()
                 src = str(row.get("source", "Finnhub")).strip()
                 img_url = str(row.get("image", "")).strip()
                 key = str(row.get("id") or link or title)
                 if title and filter_financial_news(title) and remember_key(key):
-                    items.append({"source": src, "title": title, "link": link, "image": img_url})
+                    items.append({
+                        "source": src,
+                        "title": title,
+                        "description": desc,
+                        "link": link,
+                        "image": img_url,
+                    })
     except Exception as exc:
         logger.warning("Finnhub xato: %s", exc)
     return items
@@ -285,13 +305,20 @@ def fetch_rss_news() -> list[dict]:
             root = ET.fromstring(resp.content)
             for item in root.findall(".//item")[:5]:
                 title = (item.findtext("title") or "").strip()
+                desc = clean_html(item.findtext("description") or "")
                 link = (item.findtext("link") or "").strip()
                 if not title or not filter_financial_news(title):
                     continue
                 img_url = extract_rss_image(item)
                 key = link or f"{source_name}:{title}"
                 if remember_key(key):
-                    items.append({"source": source_name, "title": title, "link": link, "image": img_url})
+                    items.append({
+                        "source": source_name,
+                        "title": title,
+                        "description": desc,
+                        "link": link,
+                        "image": img_url,
+                    })
         except Exception as exc:
             logger.warning("RSS xato (%s): %s", source_name, exc)
             continue
@@ -305,10 +332,11 @@ async def poll_news_job(context: ContextTypes.DEFAULT_TYPE):
     for entry in fresh[:8]:
         source_name = entry["source"]
         title = entry["title"]
+        description = entry.get("description", "")
         link = entry["link"]
         img_url = entry.get("image", "")
 
-        summary_text = await asyncio.to_thread(summarize_with_gemini, source_name, title)
+        summary_text = await asyncio.to_thread(summarize_with_gemini, source_name, title, description)
         caption = build_caption(source_name, title, summary_text, link)
 
         photo_to_send = None
