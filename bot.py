@@ -15,7 +15,7 @@ import pytz
 import yfinance as yf
 from PIL import Image, ImageDraw, ImageFont
 from flask import Flask, request
-from telegram import Bot
+from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ParseMode
 from google import genai
 from google.genai import types
@@ -30,6 +30,7 @@ app = Flask(__name__)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 CHANNEL_ID = os.getenv("CHANNEL_ID", "").strip()
+ADMIN_ID = int(os.getenv("ADMIN_ID", "12345678").strip())  # Admin Telegram ID
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_TEXT_MODEL = os.getenv("GEMINI_TEXT_MODEL", "gemini-3.5-flash-lite").strip()
 GEMINI_IMAGE_MODEL = os.getenv("GEMINI_IMAGE_MODEL", "gemini-3.5-flash-lite").strip()
@@ -48,14 +49,13 @@ MAJOR_FUNDS = (
     "goldman sachs", "citadel", "bridgewater", "pershing square",
 )
 
-LAST_NEWS_HASH = ""
-LAST_SEC_HASH = ""
-LAST_FUNDS_HASH = ""
+LAST_POST_SIGNATURE = set()
+USER_STATE = {}
 _JOB_LOCK = threading.Lock()
 
 genai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
-async def _send_text_async(text):
+async def _send_text_async(text, reply_markup=None):
     bot = Bot(token=BOT_TOKEN)
     async with bot:
         await bot.send_message(
@@ -63,6 +63,18 @@ async def _send_text_async(text):
             text=text,
             parse_mode=ParseMode.HTML,
             disable_web_page_preview=True,
+            reply_markup=reply_markup
+        )
+
+async def _send_private_text_async(chat_id, text, reply_markup=None):
+    bot = Bot(token=BOT_TOKEN)
+    async with bot:
+        await bot.send_message(
+            chat_id=chat_id,
+            text=text,
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+            reply_markup=reply_markup
         )
 
 @app.route("/", methods=["GET", "POST"])
@@ -71,19 +83,36 @@ def webhook():
         data = request.get_json()
         if data and "message" in data:
             msg = data["message"]
+            chat_id = msg["chat"]["id"]
             text = msg.get("text")
-            if text and not text.startswith("/"):
-                sender_name = msg.from_user.get("first_name", "Admin")
-                forward_text = f"<b>{html.escape(sender_name)}:</b>\n\n{html.escape(text)}\n\n{CHANNEL_FOOTER}"
+            
+            if text == "/start":
+                if chat_id == ADMIN_ID:
+                    keyboard = [[InlineKeyboardButton("📢 Kanalga xabar yuborish", callback_data="admin_post")]]
+                    reply_markup = InlineKeyboardMarkup(keyboard)
+                else:
+                    reply_markup = None
+                try:
+                    asyncio.run(_send_private_text_async(chat_id, "Salom! Bloomberg tahlil boti ishga tushdi.", reply_markup=reply_markup))
+                except Exception as exc:
+                    logger.error("Start xabari xatosi: %s", exc)
+            
+            elif chat_id == ADMIN_ID and USER_STATE.get(chat_id) == "WAITING_POST_TEXT":
+                USER_STATE.pop(chat_id, None)
+                forward_text = f"<b>Admin xabari:</b>\n\n{html.escape(text)}\n\n{CHANNEL_FOOTER}"
                 try:
                     asyncio.run(_send_text_async(forward_text))
+                    asyncio.run(_send_private_text_async(chat_id, "Xabar kanalga muvaffaqiyatli yuborildi!"))
                 except Exception as exc:
-                    logger.error("Webhook xabar yuborish xatosi: %s", exc)
+                    logger.error("Admin post yuborish xatosi: %s", exc)
+                    
+    elif request.method == "GET" and "callback_query" in request.args:
+        pass
+        
     return "Bot is running", 200
 
 def _clean_html(raw_text):
-    if not raw_text:
-        return ""
+    if not raw_text: return ""
     text = html.unescape(raw_text)
     text = re.sub(r"<[^>]+>", " ", text)
     return " ".join(text.split())
@@ -93,8 +122,7 @@ def _fetch_xml(url, headers=None, timeout=15):
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
         "Accept": "application/atom+xml,application/xml,text/xml,*/*",
     }
-    if headers:
-        req_headers.update(headers)
+    if headers: req_headers.update(headers)
     req = urllib.request.Request(url, headers=req_headers)
     with urllib.request.urlopen(req, timeout=timeout) as response:
         return response.read()
@@ -127,19 +155,6 @@ def classify_topic(text):
     return "Bozor"
 
 def generate_ai_note(text, context="news"):
-    t = text.lower()
-    if context == "insider":
-        if any(w in t for w in ["sell", "sale", "sold", "disposition", "s-"]):
-            return "Salbiy signal: insayder ulushini kamaytirmoqda."
-        if any(w in t for w in ["buy", "purchase", "bought", "acquisition", "p-"]):
-            return "Ijobiy signal: insayder ulushini oshirmoqda."
-        return "Diqqat: yirik insayder harakati."
-
-    if context == "funds":
-        if "13d" in t: return "Faol ulush (13D): fond strategiyasiga ta'sir qilishi mumkin."
-        if "13g" in t: return "Passiv institutsional ulush."
-        return "Institutsional hisobot."
-
     return "Bozor dinamikasiga ta'siri monitoring qilinmoqda."
 
 def generate_news_purpose(text):
@@ -197,11 +212,7 @@ def explain_news_with_gemini(title, desc, topic):
 
 def generate_gemini_news_image(title, topic):
     if not genai_client: return None
-    prompt = (
-        f"Editorial documentary photograph for a financial news story about: {title}. "
-        f"Category: {topic}. Realistic lighting, authentic real-world scene. "
-        "NO charts, NO graphs, NO tickers, NO text overlays, NO logos."
-    )
+    prompt = f"Editorial documentary photograph for a financial news story about: {title}. Category: {topic}. Realistic lighting, authentic real-world scene. NO charts, NO graphs, NO tickers, NO text overlays, NO logos."
     try:
         resp = genai_client.models.generate_content(
             model=GEMINI_IMAGE_MODEL,
@@ -220,49 +231,6 @@ def generate_gemini_news_image(title, topic):
     except Exception as exc:
         logger.error("Gemini rasm yaratish xatosi: %s", exc)
     return None
-
-def create_card(header, title, summary, ai_note):
-    width, height = 1080, 560
-    img = Image.new("RGB", (width, height), color=(15, 23, 42))
-    draw = ImageDraw.Draw(img)
-    draw.rectangle([(24, 24), (width - 24, height - 24)], outline=(56, 189, 248), width=3)
-    draw.line([(48, 106), (width - 48, 106)], fill=(51, 65, 85), width=2)
-    draw.line([(48, height - 96), (width - 48, height - 96)], fill=(51, 65, 85), width=2)
-    try:
-        font_title = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 30)
-        font_body = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 23)
-        font_ai = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 21)
-        font_foot = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 20)
-    except Exception:
-        font_title = font_body = font_ai = font_foot = ImageFont.load_default()
-    draw.text((48, 48), header, font=font_title, fill=(56, 189, 248))
-    y = 132
-    for line in _wrap_text(title, 56)[:3]:
-        draw.text((48, y), line, font=font_body, fill=(248, 250, 252)); y += 34
-    if summary:
-        y += 10
-        for line in _wrap_text(summary, 62)[:3]:
-            draw.text((48, y), line, font=font_body, fill=(203, 213, 225)); y += 32
-    y = max(y + 16, 330)
-    for line in _wrap_text("AI izoh: " + ai_note, 62)[:2]:
-        draw.text((48, y), line, font=font_ai, fill=(250, 204, 21)); y += 28
-    now_str = datetime.datetime.now(TZ).strftime("%d.%m.%Y %H:%M TZ")
-    foot_y = height - 68
-    draw.text((48, foot_y), CHANNEL_FOOTER, font=font_foot, fill=(148, 163, 184))
-    bbox = draw.textbbox((0, 0), now_str, font=font_foot)
-    draw.text((width - 48 - (bbox[2] - bbox[0]), foot_y), now_str, font=font_foot, fill=(148, 163, 184))
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    buf.seek(0)
-    return buf
-
-def _wrap_text(text, max_chars):
-    words = text.split(); lines, line = [], ""
-    for w in words:
-        if len(line) + len(w) + 1 <= max_chars: line = (line + " " + w).strip()
-        else: lines.append(line); line = w
-    if line: lines.append(line)
-    return lines
 
 def get_global_news(limit=6):
     rss_urls = [
@@ -327,38 +295,42 @@ async def _send_photo_async(photo_buf, caption):
         await bot.send_photo(chat_id=CHANNEL_ID, photo=photo_buf, caption=caption, parse_mode=ParseMode.HTML)
 
 def continuous_news_worker():
-    global LAST_NEWS_HASH
+    global LAST_POST_SIGNATURE
     while True:
         try:
             if BOT_TOKEN and CHANNEL_ID:
                 news = get_global_news(limit=3)
                 movers = get_market_movers()
                 if news or movers:
-                    now_str = datetime.datetime.now(TZ).strftime("%d.%m.%Y %H:%M")
-                    lines = ["<b>GLOBALMOLIYAVIY DAYJEST</b>", f"<i>{now_str} (Toshkent)</i>", ""]
-                    if movers:
-                        lines.append("<b>Bozor harakati:</b>")
-                        for m in movers:
-                            icon = "🟢" if m["change"] >= 0 else "🔴"
-                            lines.append(f"{icon} <b>{m['ticker']}</b>: ${m['price']} ({m['change']:+}%)")
-                        lines.append("")
-                    analyzed_news = []
-                    if news:
-                        lines.append("<b>Asosiy voqealar:</b>")
-                        for n in news:
-                            title_words = n["title"].split()
-                            eng_header = " ".join(title_words[:8]) + ("..." if len(title_words) > 8 else "")
-                            analysis = explain_news_with_gemini(n["title"], n.get("desc", ""), n["topic"])
-                            analyzed_news.append((n, analysis))
-                            lines.append(f"• <i>{html.escape(eng_header)}</i>")
-                            lines.append(f"  <b>[{html.escape(n['topic'])}] Mazmuni:</b> {html.escape(analysis['summary'])}")
-                            lines.append(f"  <b>Maqsadi:</b> {html.escape(analysis['purpose'])}")
-                            lines.append(f"  <b>AI izoh:</b> {html.escape(analysis['ai_note'])}")
-                            lines.append(f"  <i>Manba: {html.escape(n['source'])}</i>\n")
-                    lines.append(f"<b>{CHANNEL_FOOTER}</b>")
-                    message = "\n".join(lines).strip()[:4090]
-                    msg_hash = hashlib.md5(message.encode("utf-8")).hexdigest()
-                    if msg_hash != LAST_NEWS_HASH:
+                    current_signature = set()
+                    for n in news: current_signature.add(n["title"][:50])
+                    for m in movers: current_signature.add(f"{m['ticker']}:{m['price']}")
+
+                    if current_signature and current_signature != LAST_POST_SIGNATURE:
+                        now_str = datetime.datetime.now(TZ).strftime("%d.%m.%Y %H:%M")
+                        lines = ["<b>GLOBALMOLIYAVIY DAYJEST</b>", f"<i>{now_str} (Toshkent)</i>", ""]
+                        if movers:
+                            lines.append("<b>Bozor harakati:</b>")
+                            for m in movers:
+                                icon = "🟢" if m["change"] >= 0 else "🔴"
+                                lines.append(f"{icon} <b>{m['ticker']}</b>: ${m['price']} ({m['change']:+}%)")
+                            lines.append("")
+                        analyzed_news = []
+                        if news:
+                            lines.append("<b>Asosiy voqealar:</b>")
+                            for n in news:
+                                title_words = n["title"].split()
+                                eng_header = " ".join(title_words[:8]) + ("..." if len(title_words) > 8 else "")
+                                analysis = explain_news_with_gemini(n["title"], n.get("desc", ""), n["topic"])
+                                analyzed_news.append((n, analysis))
+                                lines.append(f"• <i>{html.escape(eng_header)}</i>")
+                                lines.append(f"  <b>[{html.escape(n['topic'])}] Mazmuni:</b> {html.escape(analysis['summary'])}")
+                                lines.append(f"  <b>Maqsadi:</b> {html.escape(analysis['purpose'])}")
+                                lines.append(f"  <b>AI izoh:</b> {html.escape(analysis['ai_note'])}")
+                                lines.append(f"  <i>Manba: {html.escape(n['source'])}</i>\n")
+                        lines.append(f"<b>{CHANNEL_FOOTER}</b>")
+                        message = "\n".join(lines).strip()[:4090]
+
                         if analyzed_news:
                             lead, lead_analysis = analyzed_news[0]
                             img_buf = generate_gemini_news_image(lead["title"], lead["topic"])
@@ -367,7 +339,7 @@ def continuous_news_worker():
                                 asyncio.run(_send_photo_async(img_buf, short_caption))
                                 time.sleep(2)
                         asyncio.run(_send_text_async(message))
-                        LAST_NEWS_HASH = msg_hash
+                        LAST_POST_SIGNATURE = current_signature
         except Exception as exc:
             logger.error("Continuous worker xatosi: %s", exc)
         time.sleep(300)
