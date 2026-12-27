@@ -6,6 +6,8 @@ import logging
 import threading
 import re
 import xml.etree.ElementTree as ET
+from datetime import datetime
+import pytz
 import requests
 import numpy as np
 import yfinance as yf
@@ -23,12 +25,20 @@ logging.basicConfig(
 BOT_TOKEN = os.getenv('BOT_TOKEN')
 CHANNEL_ID = os.getenv('CHANNEL_ID')
 FINNHUB_API_KEY = os.getenv('FINNHUB_API_KEY')
+TASHKENT_TZ = pytz.timezone('Asia/Tashkent')
+
+def get_tashkent_time():
+    """Toshkent vaqti va sanasini chiroyli formatda qaytaradi"""
+    now = datetime.now(TASHKENT_TZ)
+    return now.strftime("%d.%m.%Y | %H:%M (Toshkent vaqti)")
 
 def clean_html(text):
+    """HTML teglarini va ortiqcha bo'shliqlarni tozalaydi"""
     if not text:
         return ""
     clean = re.compile('<.*?>')
-    return re.sub(clean, '', text).strip()
+    text = re.sub(clean, '', text)
+    return re.sub(r'\s+', ' ', text).strip()
 
 def get_crypto_news_rss():
     url = "https://cointelegraph.com/rss"
@@ -58,7 +68,8 @@ def get_finnhub_news():
         data = r.json()
         articles = []
         for item in data:
-            if not isinstance(item, dict): continue
+            if not isinstance(item, dict):
+                continue
             summary = clean_html(item.get('summary', '')) or clean_html(item.get('headline', ''))
             articles.append({
                 'title': clean_html(item.get('headline', '')), 'link': item.get('url', ''),
@@ -81,53 +92,62 @@ def filter_financial_news(articles):
     seen_titles = set()
     for art in articles:
         text = (art['title'] + " " + art['description']).lower()
-        if any(kw in text for kw in excluded_keywords): continue
-        if not any(kw in text for kw in target_keywords): continue
+        if any(kw in text for kw in excluded_keywords):
+            continue
+        if not any(kw in text for kw in target_keywords):
+            continue
         title_clean = art['title'].strip()
-        if title_clean in seen_titles: continue
+        if title_clean in seen_titles:
+            continue
         seen_titles.add(title_clean)
         filtered.append(art)
     return filtered
 
 def summarize_with_llama(prompt):
     url = "https://text.pollinations.ai/"
-    payload = {'prompt': prompt, 'model': 'llama', 'seed': 42, 'json': False}
+    payload = {'prompt': prompt, 'model': 'llama', 'seed': int(time.time()) % 10000, 'json': False}
     try:
         r = requests.post(url, json=payload, timeout=35)
         if r.status_code == 200 and r.text.strip():
-            return r.text.strip()
+            return clean_html(r.text.strip())
     except Exception as e:
         logging.error(f"Pollinations AI error: {e}")
     return ""
 
+def summarize_english_news(text):
+    prompt = (
+        f"Summarize the following financial news in 1-2 clear, concise English sentences. "
+        f"Do not include introductory phrases like 'Here is the summary':\n\n{text[:1000]}"
+    )
+    res = summarize_with_llama(prompt)
+    if not res or len(res) < 15 or "<p" in res:
+        return text[:200].strip() + "..."
+    return res
+
+def translate_summary_to_uzbek(eng_summary):
+    prompt = (
+        f"Translate the following English financial news summary accurately into natural Uzbek (Latin script). "
+        f"Do NOT return the English text. Do NOT add notes, only the Uzbek translation:\n\n{eng_summary}"
+    )
+    res = summarize_with_llama(prompt)
+    if not res or res.strip().lower() == eng_summary.strip().lower() or "<p" in res:
+        return ""
+    return res
+
 def generate_market_impact_analysis(article_text):
     prompt = (
-        f"You are a professional financial market analyst. Analyze this news:\n'{article_text[:1200]}'\n\n"
-        "Respond strictly in UZBEK language (Latin script) using this exact format:\n\n"
+        f"You are a professional stock market analyst. Analyze this financial news:\n'{article_text[:1200]}'\n\n"
+        "Respond strictly in UZBEK language (Latin script) using this exact format:\n"
         "🤖 *AI Tahlil (Bozor va Aksiyalarga Ta'siri):*\n"
         "• *Umumiy kayfiyat:* [Ijobiy / Salbiy / Neytral]\n"
-        "• *Asosiy kompaniyaga ta'siri:* [Yangilikdagi asosiy kompaniya va uning aksiyasiga ta'siri sababi]\n"
-        "• *Ijobiy ta'sir qilishi mumkin (🟢):* [Rivojlanadigan yoki yutuqli aksiyalar va sababi]\n"
-        "• *Salbiy ta'sir qilishi mumkin (🔴):* [Zarar ko'radigan aksiyalar va sababi]\n"
-        "• *Qisqa xulosa:* [Yakuniy xulosa]"
+        "• *Asosiy kompaniyaga ta'siri:* [Ta'siri va sababi]\n"
+        "• *Ijobiy ta'sir qilishi mumkin (🟢):* [Bog'liq aksiyalar/tickerlar va sababi]\n"
+        "• *Salbiy ta'sir qilishi mumkin (🔴):* [Raqobatchi aksiyalar/tickerlar va sababi]\n"
+        "• *Qisqa xulosa:* [Bozor nimani kutishi mumkin]"
     )
     res = summarize_with_llama(prompt)
     if not res or "mavjud emas" in res.lower() or "tahlil qilinmoqda" in res.lower() or "<p" in res:
         return ""
-    return res
-
-def summarize_english_news(text):
-    prompt = f"Summarize the following news in one clear, professional English sentence:\n\n{text[:1000]}"
-    res = summarize_with_llama(prompt)
-    if not res or "<p" in res:
-        return text[:150] + "..."
-    return res
-
-def translate_summary_to_uzbek(summary_text):
-    prompt = f"Translate the following summary into clear, engaging Uzbek (Latin script) suitable for a business channel:\n\n{summary_text}"
-    res = summarize_with_llama(prompt)
-    if not res or "<p" in res:
-        return summary_text
     return res
 
 def self_fallback_image(query_str):
@@ -136,17 +156,19 @@ def self_fallback_image(query_str):
     return f"{url}{requests.utils.quote(query_str)}?width=1280&height=720&nologo=true&seed={seed}"
 
 def fetch_dynamic_image_from_query(query_str):
-    url = f"https://api.pexels.com/v1/search?query={requests.utils.quote(query_str)}&per_page=15&orientation=landscape"
-    headers = {'Authorization': os.getenv('PEXELS_API_KEY', '')}
-    try:
-        r = requests.get(url, headers=headers, timeout=10)
-        data = r.json()
-        photos = data.get('photos', [])
-        if photos:
-            selected = np.random.choice(photos)
-            return selected['src']['large2x']
-    except Exception as e:
-        logging.error(f"Pexels fetch error: {e}")
+    pexels_key = os.getenv('PEXELS_API_KEY', '')
+    if pexels_key:
+        url = f"https://api.pexels.com/v1/search?query={requests.utils.quote(query_str)}&per_page=15&orientation=landscape"
+        headers = {'Authorization': pexels_key}
+        try:
+            r = requests.get(url, headers=headers, timeout=10)
+            data = r.json()
+            photos = data.get('photos', [])
+            if photos:
+                selected = np.random.choice(photos)
+                return selected['src']['large2x']
+        except Exception as e:
+            logging.error(f"Pexels fetch error: {e}")
     return self_fallback_image(query_str)
 
 def generate_market_overview_image(stats):
@@ -164,10 +186,16 @@ def generate_market_overview_image(stats):
         ax.text(x_val + offset, bar.get_y() + bar.get_height()/2, f'${price:.2f} ({change:+.2f}%)',
                 va='center', ha='left' if x_val >= 0 else 'right', color='white', fontweight='bold', fontsize=10)
     ax.axvline(0, color='white', linewidth=1, linestyle='--')
-    ax.spines['top'].set_visible(False); ax.spines['right'].set_visible(False)
-    ax.spines['bottom'].set_color('#475569'); ax.spines['left'].set_color('#475569')
-    ax.tick_params(colors='white', which='both'); ax.xaxis.grid(True, color='#334155', linestyle='-', alpha=0.5)
-    plt.title('Daily Market Dashboard Overview', color='white', fontsize=14, fontweight='bold', pad=15)
+    ax.spines['top'].set_visible(False)
+    ax.spines['right'].set_visible(False)
+    ax.spines['bottom'].set_color('#475569')
+    ax.spines['left'].set_color('#475569')
+    ax.tick_params(colors='white', which='both')
+    ax.xaxis.grid(True, color='#334155', linestyle='-', alpha=0.5)
+    
+    timestamp_str = get_tashkent_time()
+    plt.title(f'Daily Market Dashboard Overview\n{timestamp_str}', color='white', fontsize=13, fontweight='bold', pad=15)
+    
     buf = io.BytesIO()
     plt.savefig(buf, format='png', dpi=200, bbox_inches='tight', facecolor=fig.get_facecolor(), edgecolor='none')
     buf.seek(0)
@@ -208,7 +236,8 @@ async def continuous_news_worker():
                     if overview_bytes:
                         try:
                             caption_market = (
-                                "📊 *Daily Market Watch Dashboard Overview*\n\n"
+                                f"🕒 *{get_tashkent_time()}*\n\n"
+                                "📊 *Daily Market Watch Dashboard Overview*\n"
                                 "Asosiy texnologiya va o'sish aksiyalarining bugungi holati."
                             )
                             await app.bot.send_photo(
@@ -242,12 +271,18 @@ async def continuous_news_worker():
                         query_topic = "Wall Street stock market finance trading screen"
 
                     img_url = fetch_dynamic_image_from_query(query_topic)
-                    
-                    parts = [eng_summary, "━━━━━━━━━━━━━━━━━━━━", uz_summary]
+                    timestamp_header = f"🕒 *{get_tashkent_time()}*"
+
+                    parts = [
+                        timestamp_header,
+                        f"🌐 *English:* {eng_summary}",
+                    ]
+                    if uz_summary:
+                        parts.append(f"🇺🇿 *O'zbekcha:* {uz_summary}")
                     if ai_analysis_text:
                         parts.append(ai_analysis_text)
                     parts.append(f"🔗 Manba: {art['source']}")
-                    
+
                     final_caption = "\n\n".join(parts)
 
                     try:
