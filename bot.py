@@ -3,6 +3,7 @@ import io
 import re
 import time
 import html
+import sqlite3
 import logging
 import threading
 import datetime
@@ -30,21 +31,92 @@ CHANNEL_ID = os.getenv("CHANNEL_ID", "").strip()
 ADMIN_ID_STR = os.getenv("ADMIN_ID", "").strip()
 ADMIN_ID = int(ADMIN_ID_STR) if ADMIN_ID_STR.isdigit() else 0
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_TEXT_MODEL = os.getenv("GEMINI_TEXT_MODEL", "gemini-2.5-flash").strip()
-GEMINI_IMAGE_MODEL = os.getenv("GEMINI_IMAGE_MODEL", "gemini-2.5-flash-image").strip()
+GEMINI_TEXT_MODEL = os.getenv("GEMINI_TEXT_MODEL", "gemini-3.5-flash-lite").strip()
+GEMINI_IMAGE_MODEL = os.getenv("GEMINI_IMAGE_MODEL", "gemini-3.5-flash-lite").strip()
+ENABLE_IMAGE_GEN = os.getenv("ENABLE_IMAGE_GEN", "false").strip().lower() in ("1", "true", "yes")
 PORT = int(os.getenv("PORT", "10000"))
 CHANNEL_FOOTER = "Kanal: @bbloomberg_uz"
 TZ = pytz.timezone("Asia/Tashkent")
+DB_PATH = os.getenv("SEEN_DB_PATH", "/tmp/seen_news.db")
 
-# Har bir yangilikni alohida eslab qolish (takrorlanmasligi uchun)
-SEEN_NEWS_KEYS = []
-MAX_SEEN_NEWS = 300
-LAST_MOVERS_SIG = ""
 USER_STATE = {}
 STATE_LOCK = threading.Lock()
-DATA_LOCK = threading.Lock()
+DB_LOCK = threading.Lock()
 
 genai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
+
+
+def _init_db():
+    with DB_LOCK:
+        conn = sqlite3.connect(DB_PATH)
+        try:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS seen_news (news_key TEXT PRIMARY KEY, created_at TEXT)"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def _is_seen(key: str) -> bool:
+    with DB_LOCK:
+        conn = sqlite3.connect(DB_PATH)
+        try:
+            cur = conn.execute("SELECT 1 FROM seen_news WHERE news_key = ?", (key,))
+            return cur.fetchone() is not None
+        finally:
+            conn.close()
+
+
+def _mark_seen(keys):
+    if not keys:
+        return
+    now = datetime.datetime.utcnow().isoformat()
+    with DB_LOCK:
+        conn = sqlite3.connect(DB_PATH)
+        try:
+            conn.executemany(
+                "INSERT OR IGNORE INTO seen_news (news_key, created_at) VALUES (?, ?)",
+                [(k, now) for k in keys],
+            )
+            conn.execute(
+                """
+                DELETE FROM seen_news
+                WHERE news_key NOT IN (
+                    SELECT news_key FROM seen_news ORDER BY rowid DESC LIMIT 500
+                )
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def _get_meta(key: str) -> str:
+    with DB_LOCK:
+        conn = sqlite3.connect(DB_PATH)
+        try:
+            cur = conn.execute("SELECT v FROM meta WHERE k = ?", (key,))
+            row = cur.fetchone()
+            return row[0] if row else ""
+        finally:
+            conn.close()
+
+
+def _set_meta(key: str, val: str):
+    with DB_LOCK:
+        conn = sqlite3.connect(DB_PATH)
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)",
+                (key, val),
+            )
+            conn.commit()
+        finally:
+            conn.close()
 
 
 def _run_async(coro):
@@ -110,7 +182,6 @@ def webhook():
     if request.method == "POST":
         data = request.get_json(silent=True) or {}
 
-        # Inline tugma bosilganda
         if "callback_query" in data:
             cq = data["callback_query"]
             cq_id = cq.get("id")
@@ -137,7 +208,6 @@ def webhook():
                     logger.error("Admin so'rov xatosi: %s", exc)
             return "ok", 200
 
-        # Oddiy xabarlar
         if "message" in data:
             msg = data["message"]
             chat_id = msg.get("chat", {}).get("id")
@@ -174,9 +244,7 @@ def webhook():
 
             elif ADMIN_ID and from_id == ADMIN_ID:
                 with STATE_LOCK:
-                    state = USER_STATE.get(chat_id)
-                    if state == "WAITING_POST_TEXT":
-                        USER_STATE.pop(chat_id, None)
+                    state = USER_STATE.pop(chat_id, None)
 
                 if state == "WAITING_POST_TEXT" and text:
                     forward_text = (
@@ -208,14 +276,14 @@ def _normalize_title(title):
     return " ".join(t.split())
 
 
-def _fetch_xml(url, headers=None, timeout=15):
-    req_headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
-        "Accept": "application/atom+xml,application/xml,text/xml,*/*",
-    }
-    if headers:
-        req_headers.update(headers)
-    req = urllib.request.Request(url, headers=req_headers)
+def _fetch_xml(url, timeout=15):
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+            "Accept": "application/atom+xml,application/xml,text/xml,*/*",
+        },
+    )
     with urllib.request.urlopen(req, timeout=timeout) as response:
         return response.read()
 
@@ -230,104 +298,71 @@ def extract_source_name(url):
         return "CoinTelegraph"
     if "wsj" in u or "dowjones" in u:
         return "Wall Street Journal"
-    if "bloomberg" in u:
-        return "Bloomberg"
-    if "investing" in u:
-        return "Investing.com"
     return "Moliyaviy yangiliklar"
-
-
-def _has_word(text, word):
-    return re.search(rf"\b{re.escape(word)}\b", text) is not None
 
 
 def classify_topic(text):
     t = text.lower()
-    if any(
-        _has_word(t, w)
-        for w in ["nvidia", "nvda", "ai", "chip", "semiconductor", "apple", "microsoft", "tesla"]
-    ):
+    if any(w in t for w in ["nvidia", "nvda", "ai ", "chip", "apple", "microsoft", "tesla"]):
         return "Aksiya / Texnologiya"
-    if any(_has_word(t, w) for w in ["etf", "fund", "blackrock", "vanguard", "inflow", "outflow"]):
+    if any(w in t for w in ["etf", "blackrock", "vanguard", "inflow", "outflow"]):
         return "ETF"
-    if any(_has_word(t, w) for w in ["bitcoin", "btc", "crypto", "ethereum", "eth", "solana"]):
+    if any(w in t for w in ["bitcoin", "btc", "crypto", "ethereum", "eth", "mica", "solana"]):
         return "Kripto"
-    if any(
-        _has_word(t, w)
-        for w in ["war", "sanction", "oil", "iran", "china", "russia", "geopolit", "ceasefire"]
-    ):
+    if any(w in t for w in ["war", "sanction", "oil", "iran", "china", "russia", "geopolit"]):
         return "Geosiyosat"
-    if any(_has_word(t, w) for w in ["fed", "rate", "inflation", "powell", "cpi", "ppi", "gdp"]):
+    if any(w in t for w in ["fed", "rate", "inflation", "powell", "cpi", "gdp"]):
         return "Makroiqtisodiyot"
     return "Bozor"
 
 
-def generate_ai_note(text, context="news"):
-    return "Bozor dinamikasiga ta'siri monitoring qilinmoqda."
-
-
-def generate_news_purpose(text):
-    return "Global bozordagi muhim o'zgarishlar va investorlar e'tibor qaratishi kerak bo'lgan nuqtalar."
-
-
 def explain_news_with_gemini(title, desc, topic):
-    fallback_summary = desc[:260] if desc else "Tafsilotlar manbada keltirilgan."
+    fallback = {
+        "summary": desc[:240] if desc else "Tafsilotlar manbada keltirilgan.",
+        "purpose": "Investorlar uchun bozor kayfiyati va risklarni baholash.",
+        "ai_note": "Gemini javobi vaqtincha olinmadi; manba matni ko'rsatildi.",
+    }
     if not genai_client:
-        return {
-            "summary": fallback_summary,
-            "purpose": generate_news_purpose(title),
-            "ai_note": generate_ai_note(title, context="news"),
-        }
+        return fallback
 
     prompt = (
-        "Quyidagi moliyaviy yangilikni o'zbek tilida (lotin yozuvida) oddiy va tushunarli qilib tushuntirib ber.\n"
-        f"Sarlavha: {title}\nQisqa matn: {desc}\nKategoriya: {topic}\n\n"
-        "Javobni FAQAT quyidagi 3 qator formatda qaytar:\n"
-        "MAZMUH: [Yangilik aynan nima haqida? 2-3 gap]\n"
-        "MAQSAD: [Investor uchun nima uchun muhim? 1 gap]\n"
-        "TAHLIL: [Bozorga ta'siri qanday? 1-2 gap]"
+        "Quyidagi moliyaviy yangilikni o'zbek tilida (lotin) tushuntir.\n"
+        f"Sarlavha: {title}\nMatn: {desc}\nKategoriya: {topic}\n\n"
+        "FAQAT 3 qator:\n"
+        "MAZMUH: ...\n"
+        "MAQSAD: ...\n"
+        "TAHLIL: ..."
     )
-
     try:
         resp = genai_client.models.generate_content(
             model=GEMINI_TEXT_MODEL,
             contents=prompt,
         )
         raw = (resp.text or "").strip()
-        summary, purpose, ai_note = "", "", ""
+        out = {"summary": "", "purpose": "", "ai_note": ""}
         for line in raw.splitlines():
-            clean = line.strip()
-            upper = clean.upper()
-            if upper.startswith("MAZMUH:") or upper.startswith("MAZMUNI:"):
-                summary = clean.split(":", 1)[1].strip()
-            elif upper.startswith("MAQSAD:") or upper.startswith("MAQSADI:"):
-                purpose = clean.split(":", 1)[1].strip()
-            elif upper.startswith("TAHLIL:") or upper.startswith("AI IZOH:"):
-                ai_note = clean.split(":", 1)[1].strip()
-
-        if summary:
-            return {
-                "summary": summary,
-                "purpose": purpose or generate_news_purpose(title),
-                "ai_note": ai_note or generate_ai_note(title, context="news"),
-            }
+            up = line.upper().strip()
+            if up.startswith(("MAZMUH:", "MAZMUNI:")):
+                out["summary"] = line.split(":", 1)[1].strip()
+            elif up.startswith(("MAQSAD:", "MAQSADI:")):
+                out["purpose"] = line.split(":", 1)[1].strip()
+            elif up.startswith(("TAHLIL:", "AI IZOH:")):
+                out["ai_note"] = line.split(":", 1)[1].strip()
+        if out["summary"]:
+            out["purpose"] = out["purpose"] or fallback["purpose"]
+            out["ai_note"] = out["ai_note"] or "Bozor reaksiyasi kuzatilmoqda."
+            return out
     except Exception as exc:
-        logger.error("Gemini matn tahlili xatosi: %s", exc)
-
-    return {
-        "summary": fallback_summary,
-        "purpose": generate_news_purpose(title),
-        "ai_note": generate_ai_note(title, context="news"),
-    }
+        logger.error("Gemini matn xatosi (%s): %s", GEMINI_TEXT_MODEL, exc)
+    return fallback
 
 
 def generate_gemini_news_image(title, topic):
-    if not genai_client:
+    if not ENABLE_IMAGE_GEN or not genai_client:
         return None
     prompt = (
-        f"Editorial documentary photograph for a financial news story about: {title}. "
-        f"Category: {topic}. Realistic lighting, authentic real-world scene. "
-        "NO charts, NO graphs, NO tickers, NO text overlays, NO logos."
+        f"Editorial documentary photo for financial news: {title} ({topic}). "
+        "No charts, no tickers, no text overlays, no logos."
     )
     try:
         resp = genai_client.models.generate_content(
@@ -335,8 +370,7 @@ def generate_gemini_news_image(title, topic):
             contents=prompt,
             config=types.GenerateContentConfig(response_modalities=["IMAGE"]),
         )
-        candidates = getattr(resp, "candidates", None) or []
-        for cand in candidates:
+        for cand in getattr(resp, "candidates", None) or []:
             parts = getattr(getattr(cand, "content", None), "parts", None) or []
             for part in parts:
                 inline = getattr(part, "inline_data", None)
@@ -345,65 +379,59 @@ def generate_gemini_news_image(title, topic):
                     buf.seek(0)
                     return buf
     except Exception as exc:
-        logger.warning("Rasm yaratish o'tkazib yuborildi: %s", exc)
+        logger.warning("Rasm o'tkazib yuborildi: %s", exc)
     return None
 
 
 def get_global_news(limit=3):
     rss_urls = [
         "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrll0133&id=10000664",
-        "https://cointelegraph.com/rss",
         "https://feeds.content.dowjones.io/public/rss/mw_marketpulse",
         "https://www.marketwatch.com/rss/topstories",
+        "https://cointelegraph.com/rss",
     ]
-    skip_words = [
-        "my daughter", "my son", "forever home", "moneyist", "i'm no warren buffett",
-        "retired", "retirement", "live rent-free", "dear ", "flight", "airfare",
-        "spring-break", "vacation", "travel", "recipe", "diet", "exercise",
-    ]
-    fresh_news = []
-
-    with DATA_LOCK:
-        seen_set = set(SEEN_NEWS_KEYS)
-
+    buckets = []
     for url in rss_urls:
-        if len(fresh_news) >= limit:
-            break
+        items = []
         try:
-            xml_data = _fetch_xml(url)
-            root = ET.fromstring(xml_data)
+            root = ET.fromstring(_fetch_xml(url))
             for item in root.findall(".//channel/item"):
-                title_elem = item.find("title")
-                desc_elem = item.find("description")
-                if title_elem is None or not title_elem.text:
+                t_el = item.find("title")
+                d_el = item.find("description")
+                if t_el is None or not t_el.text:
                     continue
-                title = title_elem.text.strip()
-                norm_key = _normalize_title(title)
-                if not norm_key or norm_key in seen_set:
+                title = t_el.text.strip()
+                key = _normalize_title(title)
+                if not key or _is_seen(key):
                     continue
-
-                desc = _clean_html(desc_elem.text) if desc_elem is not None else ""
-                t_low = (title + " " + desc).lower()
-                if any(w in t_low for w in skip_words):
-                    continue
-
-                source_name = extract_source_name(url)
-                if not any(_normalize_title(n["title"]) == norm_key for n in fresh_news):
-                    fresh_news.append(
-                        {
-                            "key": norm_key,
-                            "title": title,
-                            "desc": desc[:600],
-                            "topic": classify_topic(title + " " + desc),
-                            "source": source_name,
-                        }
-                    )
-                if len(fresh_news) >= limit:
-                    break
+                desc = _clean_html(d_el.text) if d_el is not None else ""
+                items.append(
+                    {
+                        "key": key,
+                        "title": title,
+                        "desc": desc[:600],
+                        "topic": classify_topic(title + " " + desc),
+                        "source": extract_source_name(url),
+                    }
+                )
         except Exception as exc:
             logger.error("RSS xatosi (%s): %s", url, exc)
+        buckets.append(items)
 
-    return fresh_news
+    picked = []
+    seen_in_batch = set()
+    idx = 0
+    while len(picked) < limit and any(idx < len(b) for b in buckets):
+        for b in buckets:
+            if idx < len(b):
+                entry = b[idx]
+                if entry["key"] not in seen_in_batch:
+                    seen_in_batch.add(entry["key"])
+                    picked.append(entry)
+                    if len(picked) >= limit:
+                        break
+        idx += 1
+    return picked
 
 
 def get_market_movers():
@@ -423,8 +451,13 @@ def get_market_movers():
                 if prev == 0:
                     continue
                 chg = ((price - prev) / prev) * 100
-                label = t.replace("-USD", "")
-                movers.append({"ticker": label, "price": round(price, 2), "change": round(chg, 2)})
+                movers.append(
+                    {
+                        "ticker": t.replace("-USD", ""),
+                        "price": round(price, 2),
+                        "change": round(chg, 2),
+                    }
+                )
             except Exception:
                 continue
     except Exception as exc:
@@ -434,22 +467,22 @@ def get_market_movers():
 
 
 def continuous_news_worker():
-    global LAST_MOVERS_SIG
     while True:
         try:
             if BOT_TOKEN and CHANNEL_ID:
                 news = get_global_news(limit=3)
                 if not news:
-                    logger.info("Yangi (avval chiqmagan) yangilik topilmadi.")
+                    logger.info("Yangi (DB'da yo'q) yangilik topilmadi.")
                     time.sleep(300)
                     continue
 
                 movers = get_market_movers()
                 movers_sig = "|".join(f"{m['ticker']}:{m['price']}:{m['change']}" for m in movers)
-                include_movers = movers and movers_sig != LAST_MOVERS_SIG
+                last_movers = _get_meta("last_movers_sig")
+                include_movers = bool(movers and movers_sig != last_movers)
 
                 now_str = datetime.datetime.now(TZ).strftime("%d.%m.%Y %H:%M")
-                lines = ["<b>GLOBAL MOLIYAVIY DAYJEST</b>", f"<i>{now_str} (Toshkent)</i>", ""]
+                lines = ["<b>GLOBAL MOLIYAVIY DAYJEST v3</b>", f"<i>{now_str} (Toshkent)</i>", ""]
 
                 if include_movers:
                     lines.append("<b>Bozor harakati:</b>")
@@ -458,54 +491,54 @@ def continuous_news_worker():
                         lines.append(f"{icon} <b>{m['ticker']}</b>: ${m['price']} ({m['change']:+}%)")
                     lines.append("")
 
-                analyzed_news = []
+                analyzed = []
                 lines.append("<b>Asosiy voqealar:</b>")
                 for n in news:
-                    title_words = n["title"].split()
-                    eng_header = " ".join(title_words[:8]) + ("..." if len(title_words) > 8 else "")
-                    analysis = explain_news_with_gemini(n["title"], n.get("desc", ""), n["topic"])
-                    analyzed_news.append((n, analysis))
-                    lines.append(f"• <i>{html.escape(eng_header)}</i>")
-                    lines.append(f"  <b>[{html.escape(n['topic'])}] Mazmuni:</b> {html.escape(analysis['summary'])}")
-                    lines.append(f"  <b>Maqsadi:</b> {html.escape(analysis['purpose'])}")
-                    lines.append(f"  <b>AI izoh:</b> {html.escape(analysis['ai_note'])}")
+                    header = " ".join(n["title"].split()[:8])
+                    analysis = explain_news_with_gemini(n["title"], n["desc"], n["topic"])
+                    analyzed.append((n, analysis))
+                    lines.append(f"• <i>{html.escape(header)}</i>")
+                    lines.append(f"  <b>[{html.escape(n['topic'])}] MAZMUH:</b> {html.escape(analysis['summary'])}")
+                    lines.append(f"  <b>MAQSAD:</b> {html.escape(analysis['purpose'])}")
+                    lines.append(f"  <b>TAHLIL:</b> {html.escape(analysis['ai_note'])}")
                     lines.append(f"  <i>Manba: {html.escape(n['source'])}</i>\n")
 
                 lines.append(f"<b>{CHANNEL_FOOTER}</b>")
                 message = "\n".join(lines).strip()[:4090]
 
-                lead, lead_analysis = analyzed_news[0]
-                try:
-                    img_buf = generate_gemini_news_image(lead["title"], lead["topic"])
-                    if img_buf:
-                        short_caption = (
+                lead, lead_analysis = analyzed[0]
+                img_buf = generate_gemini_news_image(lead["title"], lead["topic"])
+                if img_buf:
+                    try:
+                        caption = (
                             f"<b>{html.escape(lead['title'][:180])}</b>\n"
-                            f"<b>Mazmuni:</b> {html.escape(lead_analysis['summary'][:320])}\n"
-                            f"<b>AI izoh:</b> {html.escape(lead_analysis['ai_note'][:220])}\n"
+                            f"<b>MAZMUH:</b> {html.escape(lead_analysis['summary'][:320])}\n"
                             f"<i>Manba: {html.escape(lead['source'])}</i>\n"
                             f"<b>{CHANNEL_FOOTER}</b>"
                         )[:1020]
-                        _run_async(_send_photo_async(img_buf, short_caption))
+                        _run_async(_send_photo_async(img_buf, caption))
                         time.sleep(2)
-                except Exception as img_exc:
-                    logger.error("Rasm yuborishda xatolik, matn davom etadi: %s", img_exc)
+                    except Exception as exc:
+                        logger.error("Rasm yuborish xatosi: %s", exc)
 
                 _run_async(_send_channel_text_async(message))
-
-                with DATA_LOCK:
-                    for n in news:
-                        if n["key"] not in SEEN_NEWS_KEYS:
-                            SEEN_NEWS_KEYS.append(n["key"])
-                    if len(SEEN_NEWS_KEYS) > MAX_SEEN_NEWS:
-                        del SEEN_NEWS_KEYS[:-MAX_SEEN_NEWS]
-                    if include_movers:
-                        LAST_MOVERS_SIG = movers_sig
+                _mark_seen([n["key"] for n in news])
+                if include_movers:
+                    _set_meta("last_movers_sig", movers_sig)
         except Exception as exc:
-            logger.error("Continuous worker xatosi: %s", exc)
+            logger.error("Worker xatosi: %s", exc)
         time.sleep(300)
 
 
+_init_db()
+
 if __name__ == "__main__":
-    logger.info("Bot ishga tushmoqda, PORT=%s, ADMIN_ID=%s", PORT, ADMIN_ID)
+    logger.info(
+        "Bot v3 ishga tushmoqda, PORT=%s, ADMIN_ID=%s, TEXT_MODEL=%s, IMAGE_GEN=%s",
+        PORT,
+        ADMIN_ID,
+        GEMINI_TEXT_MODEL,
+        ENABLE_IMAGE_GEN,
+    )
     threading.Thread(target=continuous_news_worker, daemon=True).start()
     app.run(host="0.0.0.0", port=PORT)
