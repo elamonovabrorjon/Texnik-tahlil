@@ -11,7 +11,13 @@ import asyncio
 import urllib.request
 import xml.etree.ElementTree as ET
 from flask import Flask, request
-from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import (
+    Bot,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+)
 from telegram.constants import ParseMode
 from google import genai
 
@@ -33,9 +39,20 @@ PORT = int(os.getenv("PORT", "10000"))
 CHANNEL_FOOTER = "Kanal: @bbloomberg_uz"
 DB_PATH = os.getenv("SEEN_DB_PATH", "/tmp/seen_news.db")
 
+BTN_PORTFOLIO = "Investorlar portfeli"
+BTN_CONGRESS_TRADES = "Kongress savdolari"
+BTN_MARKET_SUMMARY = "Bozor xulosasi"
+BTN_LANG_TOGGLE = "Til / Тил (Lotin/Kirill)"
+BTN_COMPETITORS = "Raqobat tahlili"
+BTN_CONGRESS_MEMBERS = "Kongress ishtirokchilari"
+BTN_VIP_PORTFOLIO = "Investorlar portfeli (VIP)"
+BTN_VIP_TEACHER = "VIP Ustoz rejimi"
+BTN_CHANNEL_POST = "📢 Kanalga yozish"
+
 USER_STATE = {}
 STATE_LOCK = threading.Lock()
 DB_LOCK = threading.Lock()
+WORKER_LOCK = threading.Lock()
 
 genai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
@@ -63,6 +80,9 @@ def _init_db():
         try:
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS seen_news (news_key TEXT PRIMARY KEY, created_at TEXT)"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS user_prefs (user_id INTEGER PRIMARY KEY, lang TEXT DEFAULT 'lat')"
             )
             conn.commit()
         finally:
@@ -101,6 +121,50 @@ def _mark_seen(keys):
             conn.commit()
         finally:
             conn.close()
+
+
+def _get_user_lang(user_id: int) -> str:
+    with DB_LOCK:
+        conn = sqlite3.connect(DB_PATH)
+        try:
+            cur = conn.execute("SELECT lang FROM user_prefs WHERE user_id = ?", (user_id,))
+            row = cur.fetchone()
+            return row[0] if row else "lat"
+        finally:
+            conn.close()
+
+
+def _toggle_user_lang(user_id: int) -> str:
+    current = _get_user_lang(user_id)
+    nxt = "cyr" if current == "lat" else "lat"
+    with DB_LOCK:
+        conn = sqlite3.connect(DB_PATH)
+        try:
+            conn.execute(
+                "INSERT INTO user_prefs (user_id, lang) VALUES (?, ?) "
+                "ON CONFLICT(user_id) DO UPDATE SET lang = excluded.lang",
+                (user_id, nxt),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    return nxt
+
+
+def _build_main_keyboard(is_admin: bool) -> ReplyKeyboardMarkup:
+    rows = [
+        [KeyboardButton(BTN_PORTFOLIO), KeyboardButton(BTN_CONGRESS_TRADES)],
+        [KeyboardButton(BTN_MARKET_SUMMARY), KeyboardButton(BTN_LANG_TOGGLE)],
+        [KeyboardButton(BTN_COMPETITORS), KeyboardButton(BTN_CONGRESS_MEMBERS)],
+    ]
+    if is_admin:
+        rows.append([KeyboardButton(BTN_VIP_PORTFOLIO), KeyboardButton(BTN_VIP_TEACHER)])
+        rows.append([KeyboardButton(BTN_CHANNEL_POST)])
+    return ReplyKeyboardMarkup(rows, resize_keyboard=True)
+
+
+def _format_by_lang(text_lat: str, text_cyr: str, lang: str) -> str:
+    return text_cyr if lang == "cyr" else text_lat
 
 
 def _run_async(coro):
@@ -147,6 +211,26 @@ async def _answer_callback_async(callback_query_id, text=None):
         await bot.answer_callback_query(callback_query_id=callback_query_id, text=text)
 
 
+def _send_admin_post_prompt(chat_id: int, is_admin: bool, lang: str):
+    kb = _build_main_keyboard(is_admin)
+    if not is_admin:
+        msg = _format_by_lang(
+            "Bu bo‘lim faqat admin uchun.",
+            "Бу бўлим фақат админ учун.",
+            lang,
+        )
+        _run_async(_send_private_text_async(chat_id, msg, reply_markup=kb))
+        return
+    with STATE_LOCK:
+        USER_STATE[chat_id] = "WAITING_POST_TEXT"
+    msg = _format_by_lang(
+        "Kanalga yuboriladigan xabar matnini yozing (bekor qilish uchun /start).",
+        "Каналга юбориладиган хабар матнини ёзинг (бекор қилиш учун /start).",
+        lang,
+    )
+    _run_async(_send_private_text_async(chat_id, msg, reply_markup=kb))
+
+
 @app.route("/", methods=["GET", "POST"])
 @app.route("/webhook", methods=["GET", "POST"])
 def webhook():
@@ -159,22 +243,17 @@ def webhook():
             from_id = cq.get("from", {}).get("id")
             chat_id = cq.get("message", {}).get("chat", {}).get("id")
             cb_data = cq.get("data")
+            is_admin = bool(ADMIN_ID and from_id == ADMIN_ID)
+            lang = _get_user_lang(from_id or chat_id or 0)
 
             try:
                 _run_async(_answer_callback_async(cq_id))
             except Exception as exc:
                 logger.error("Callback javob xatosi: %s", exc)
 
-            if from_id == ADMIN_ID and cb_data == "admin_post" and chat_id:
-                with STATE_LOCK:
-                    USER_STATE[chat_id] = "WAITING_POST_TEXT"
+            if cb_data == "admin_post" and chat_id:
                 try:
-                    _run_async(
-                        _send_private_text_async(
-                            chat_id,
-                            "Kanalga yuboriladigan xabar matnini yozing.",
-                        )
-                    )
+                    _send_admin_post_prompt(chat_id, is_admin, lang)
                 except Exception as exc:
                     logger.error("Admin so'rov xatosi: %s", exc)
             return "ok", 200
@@ -188,48 +267,130 @@ def webhook():
             if not chat_id:
                 return "ok", 200
 
-            if text == "/start":
-                with STATE_LOCK:
-                    USER_STATE.pop(chat_id, None)
-                if ADMIN_ID and from_id == ADMIN_ID:
-                    keyboard = [
-                        [
-                            InlineKeyboardButton(
-                                "📢 Kanalga xabar yuborish",
-                                callback_data="admin_post",
-                            )
-                        ]
-                    ]
-                    reply_markup = InlineKeyboardMarkup(keyboard)
-                    greeting = "Salom, Admin! Bloomberg tahlil boti tayyor."
-                else:
-                    reply_markup = None
-                    greeting = "Salom! Bloomberg tahlil boti ishga tushdi."
+            is_admin = bool(ADMIN_ID and from_id == ADMIN_ID)
+            lang = _get_user_lang(from_id)
+            kb = _build_main_keyboard(is_admin)
 
-                try:
-                    _run_async(
-                        _send_private_text_async(chat_id, greeting, reply_markup=reply_markup)
+            try:
+                if text == "/start":
+                    with STATE_LOCK:
+                        USER_STATE.pop(chat_id, None)
+                    greeting = _format_by_lang(
+                        "Salom! Kerakli bo‘limni tanlang.",
+                        "Салом! Керакли бўлимни танланг.",
+                        lang,
                     )
-                except Exception as exc:
-                    logger.error("Start xabari xatosi: %s", exc)
-
-            elif ADMIN_ID and from_id == ADMIN_ID:
-                with STATE_LOCK:
-                    state = USER_STATE.pop(chat_id, None)
-
-                if state == "WAITING_POST_TEXT" and text:
-                    forward_text = (
-                        f"<b>Admin xabari:</b>\n\n{html.escape(text)}\n\n{CHANNEL_FOOTER}"
+                    inline_kb = (
+                        InlineKeyboardMarkup(
+                            [[InlineKeyboardButton(BTN_CHANNEL_POST, callback_data="admin_post")]]
+                        )
+                        if is_admin
+                        else None
                     )
-                    try:
-                        _run_async(_send_channel_text_async(forward_text))
+                    _run_async(_send_private_text_async(chat_id, greeting, reply_markup=kb))
+                    if inline_kb:
                         _run_async(
                             _send_private_text_async(
-                                chat_id, "Xabar kanalga muvaffaqiyatli yuborildi."
+                                chat_id,
+                                "Tezkor boshqaruv:",
+                                reply_markup=inline_kb,
                             )
                         )
-                    except Exception as exc:
-                        logger.error("Admin post yuborish xatosi: %s", exc)
+                    return "ok", 200
+
+                if text == BTN_CHANNEL_POST:
+                    _send_admin_post_prompt(chat_id, is_admin, lang)
+                    return "ok", 200
+
+                if is_admin:
+                    with STATE_LOCK:
+                        state = USER_STATE.get(chat_id)
+                    if state == "WAITING_POST_TEXT" and text:
+                        with STATE_LOCK:
+                            USER_STATE.pop(chat_id, None)
+                        forward_text = (
+                            f"<b>Admin xabari:</b>\n\n{html.escape(text)}\n\n{CHANNEL_FOOTER}"
+                        )
+                        _run_async(_send_channel_text_async(forward_text))
+                        done_msg = _format_by_lang(
+                            "Xabar kanalga muvaffaqiyatli yuborildi.",
+                            "Хабар каналга муваффақиятли юборилди.",
+                            lang,
+                        )
+                        _run_async(_send_private_text_async(chat_id, done_msg, reply_markup=kb))
+                        return "ok", 200
+
+                if text == BTN_LANG_TOGGLE:
+                    new_lang = _toggle_user_lang(from_id)
+                    reply = (
+                        "Кирилл режими ёқилди."
+                        if new_lang == "cyr"
+                        else "Lotin rejimi yoqildi."
+                    )
+                    _run_async(
+                        _send_private_text_async(
+                            chat_id, reply, reply_markup=_build_main_keyboard(is_admin)
+                        )
+                    )
+                elif text == BTN_PORTFOLIO:
+                    out = _format_by_lang(
+                        "Investorlar portfeli bo‘limi faol (13F/institutsional kuzatuv).",
+                        "Инвесторлар портфели бўлими фаол (13F/институционал кузатув).",
+                        lang,
+                    )
+                    _run_async(_send_private_text_async(chat_id, out, reply_markup=kb))
+                elif text == BTN_CONGRESS_TRADES:
+                    out = _format_by_lang(
+                        "Kongress savdolari bo‘limi faol.",
+                        "Конгресс савдолари бўлими фаол.",
+                        lang,
+                    )
+                    _run_async(_send_private_text_async(chat_id, out, reply_markup=kb))
+                elif text == BTN_MARKET_SUMMARY:
+                    out = _format_by_lang(
+                        "Bozor xulosasi: real-time RSS + Gemini oqimi @bbloomberg_uz kanaliga yuborilmoqda.",
+                        "Бозор хулосаси: real-time RSS + Gemini оқими @bbloomberg_uz каналига юборилмоқда.",
+                        lang,
+                    )
+                    _run_async(_send_private_text_async(chat_id, out, reply_markup=kb))
+                elif text == BTN_COMPETITORS:
+                    out = _format_by_lang(
+                        "Raqobat tahlili bo‘limi faol.",
+                        "Рақобат таҳлили бўлими фаол.",
+                        lang,
+                    )
+                    _run_async(_send_private_text_async(chat_id, out, reply_markup=kb))
+                elif text == BTN_CONGRESS_MEMBERS:
+                    out = _format_by_lang(
+                        "Kongress ishtirokchilari bo‘limi faol.",
+                        "Конгресс иштирокчилари бўлими фаол.",
+                        lang,
+                    )
+                    _run_async(_send_private_text_async(chat_id, out, reply_markup=kb))
+                elif text == BTN_VIP_PORTFOLIO:
+                    out = (
+                        _format_by_lang(
+                            "VIP Investorlar portfeli ochildi.",
+                            "VIP Инвесторлар портфели очилди.",
+                            lang,
+                        )
+                        if is_admin
+                        else _format_by_lang("Ruxsat yo‘q.", "Рухсат йўқ.", lang)
+                    )
+                    _run_async(_send_private_text_async(chat_id, out, reply_markup=kb))
+                elif text == BTN_VIP_TEACHER:
+                    out = (
+                        _format_by_lang(
+                            "VIP Ustoz rejimi faollashtirildi.",
+                            "VIP Устоз режими фаоллаштирилди.",
+                            lang,
+                        )
+                        if is_admin
+                        else _format_by_lang("Ruxsat yo‘q.", "Рухсат йўқ.", lang)
+                    )
+                    _run_async(_send_private_text_async(chat_id, out, reply_markup=kb))
+            except Exception as exc:
+                logger.error("Message handler xatosi: %s", exc)
 
     return "Bot is running", 200
 
@@ -349,67 +510,72 @@ def explain_news_with_gemini(title, desc, topic):
 
 
 def fetch_and_post_single_news():
-    rss_urls = [
-        "https://feeds.finance.yahoo.com/rss/2.0/headline?s=^GSPC,^IXIC,BTC-USD&region=US&lang=en-US",
-        "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrll0133&id=10000664",
-        "https://feeds.content.dowjones.io/public/rss/mw_marketpulse",
-        "https://www.marketwatch.com/rss/topstories",
-        "https://cointelegraph.com/rss",
-    ]
-
-    found_item = None
-    for url in rss_urls:
-        try:
-            xml_data = _fetch_xml(url)
-            root = ET.fromstring(xml_data)
-            for item in root.findall(".//channel/item"):
-                t_el = item.find("title")
-                d_el = item.find("description")
-                l_el = item.find("link")
-                if t_el is None or not t_el.text:
-                    continue
-                title = t_el.text.strip()
-                if _is_blocked_title(title):
-                    continue
-                link = (l_el.text or "").strip() if l_el is not None else ""
-                desc = _clean_html(d_el.text) if d_el is not None else ""
-                low = (title + " " + desc).lower()
-                if any(p in low for p in SKIP_PHRASES):
-                    continue
-                keys = _news_keys(title, link)
-                if any(_is_seen(k) for k in keys):
-                    continue
-
-                found_item = {
-                    "keys": keys,
-                    "title": title,
-                    "desc": desc[:600],
-                    "topic": classify_topic(title + " " + desc),
-                    "source": extract_source_name(url),
-                }
-                break
-        except Exception as exc:
-            logger.error("RSS xatosi (%s): %s", url, exc)
-        if found_item:
-            break
-
-    if not found_item:
+    if not WORKER_LOCK.acquire(blocking=False):
         return
+    try:
+        rss_urls = [
+            "https://feeds.finance.yahoo.com/rss/2.0/headline?s=^GSPC,^IXIC,BTC-USD&region=US&lang=en-US",
+            "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrll0133&id=10000664",
+            "https://feeds.content.dowjones.io/public/rss/mw_marketpulse",
+            "https://www.marketwatch.com/rss/topstories",
+            "https://cointelegraph.com/rss",
+        ]
 
-    item = found_item
-    analysis = explain_news_with_gemini(item["title"], item["desc"], item["topic"])
+        found_item = None
+        for url in rss_urls:
+            try:
+                xml_data = _fetch_xml(url)
+                root = ET.fromstring(xml_data)
+                for item in root.findall(".//channel/item"):
+                    t_el = item.find("title")
+                    d_el = item.find("description")
+                    l_el = item.find("link")
+                    if t_el is None or not t_el.text:
+                        continue
+                    title = t_el.text.strip()
+                    if _is_blocked_title(title):
+                        continue
+                    link = (l_el.text or "").strip() if l_el is not None else ""
+                    desc = _clean_html(d_el.text) if d_el is not None else ""
+                    low = (title + " " + desc).lower()
+                    if any(p in low for p in SKIP_PHRASES):
+                        continue
+                    keys = _news_keys(title, link)
+                    if any(_is_seen(k) for k in keys):
+                        continue
 
-    lines = [
-        f"<b>EN: {html.escape(item['title'])}</b>\n",
-        f"<b>UZ: {html.escape(analysis['title_uz'])}</b>\n",
-        f"<b>[{html.escape(item['topic'])}] Qisqacha:</b> {html.escape(analysis['summary'])}",
-        f"<b>Izoh:</b> {html.escape(analysis['ai_note'])}",
-        f"\n<i>Manba: {html.escape(item['source'])}</i>\n",
-        f"<b>{CHANNEL_FOOTER}</b>",
-    ]
-    formatted_message = "\n".join(lines).strip()[:4090]
-    _run_async(_send_channel_text_async(formatted_message))
-    _mark_seen(item["keys"])
+                    found_item = {
+                        "keys": keys,
+                        "title": title,
+                        "desc": desc[:600],
+                        "topic": classify_topic(title + " " + desc),
+                        "source": extract_source_name(url),
+                    }
+                    break
+            except Exception as exc:
+                logger.error("RSS xatosi (%s): %s", url, exc)
+            if found_item:
+                break
+
+        if not found_item:
+            return
+
+        item = found_item
+        _mark_seen(item["keys"])
+        analysis = explain_news_with_gemini(item["title"], item["desc"], item["topic"])
+
+        lines = [
+            f"<b>EN: {html.escape(item['title'])}</b>\n",
+            f"<b>UZ: {html.escape(analysis['title_uz'])}</b>\n",
+            f"<b>[{html.escape(item['topic'])}] Qisqacha:</b> {html.escape(analysis['summary'])}",
+            f"<b>Izoh:</b> {html.escape(analysis['ai_note'])}",
+            f"\n<i>Manba: {html.escape(item['source'])}</i>\n",
+            f"<b>{CHANNEL_FOOTER}</b>",
+        ]
+        formatted_message = "\n".join(lines).strip()[:4090]
+        _run_async(_send_channel_text_async(formatted_message))
+    finally:
+        WORKER_LOCK.release()
 
 
 def continuous_news_worker():
@@ -428,4 +594,3 @@ if __name__ == "__main__":
     logger.info("Bot v5 ishga tushmoqda, PORT=%s, ADMIN_ID=%s", PORT, ADMIN_ID)
     threading.Thread(target=continuous_news_worker, daemon=True).start()
     app.run(host="0.0.0.0", port=PORT)
-
