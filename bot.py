@@ -3,17 +3,14 @@ import io
 import re
 import time
 import html
-import hashlib
 import logging
 import threading
 import datetime
 import asyncio
-import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 import pytz
 import yfinance as yf
-from PIL import Image, ImageDraw, ImageFont
 from flask import Flask, request
 from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ParseMode
@@ -30,7 +27,7 @@ app = Flask(__name__)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 CHANNEL_ID = os.getenv("CHANNEL_ID", "").strip()
-ADMIN_ID = int(os.getenv("ADMIN_ID", "12345678").strip())  # Admin Telegram ID
+ADMIN_ID = int(os.getenv("ADMIN_ID", "12345678").strip())
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_TEXT_MODEL = os.getenv("GEMINI_TEXT_MODEL", "gemini-3.5-flash-lite").strip()
 GEMINI_IMAGE_MODEL = os.getenv("GEMINI_IMAGE_MODEL", "gemini-3.5-flash-lite").strip()
@@ -38,20 +35,8 @@ PORT = int(os.getenv("PORT", "10000"))
 CHANNEL_FOOTER = "Kanal: @bbloomberg_uz"
 TZ = pytz.timezone("Asia/Tashkent")
 
-SEC_USER_AGENT = os.getenv(
-    "SEC_USER_AGENT",
-    "BbloombergUzBot/1.0 (contact@example.com)"
-).strip()
-
-MAJOR_FUNDS = (
-    "blackrock", "vanguard", "berkshire hathaway", "fmr llc", "fidelity",
-    "capital group", "state street", "jpmorgan", "morgan stanley",
-    "goldman sachs", "citadel", "bridgewater", "pershing square",
-)
-
 LAST_POST_SIGNATURE = set()
 USER_STATE = {}
-_JOB_LOCK = threading.Lock()
 
 genai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
@@ -106,9 +91,6 @@ def webhook():
                 except Exception as exc:
                     logger.error("Admin post yuborish xatosi: %s", exc)
                     
-    elif request.method == "GET" and "callback_query" in request.args:
-        pass
-        
     return "Bot is running", 200
 
 def _clean_html(raw_text):
@@ -229,7 +211,7 @@ def generate_gemini_news_image(title, topic):
                     buf.seek(0)
                     return buf
     except Exception as exc:
-        logger.error("Gemini rasm yaratish xatosi: %s", exc)
+        logger.warning("Rasm yaratish vaqtincha ishlamayapti (503 yoki boshqa xatolik), o'tkazib yuboriladi: %s", exc)
     return None
 
 def get_global_news(limit=6):
@@ -331,13 +313,18 @@ def continuous_news_worker():
                         lines.append(f"<b>{CHANNEL_FOOTER}</b>")
                         message = "\n".join(lines).strip()[:4090]
 
+                        # Rasm yaratishda xato bo'lsa, xatolikni tutib olib, shunchaki matnli xabarni yuboramiz
                         if analyzed_news:
                             lead, lead_analysis = analyzed_news[0]
-                            img_buf = generate_gemini_news_image(lead["title"], lead["topic"])
-                            if img_buf:
-                                short_caption = f"<b>{html.escape(lead['title'][:180])}</b>\n<b>Mazmuni:</b> {html.escape(lead_analysis['summary'][:320])}\n<b>AI izoh:</b> {html.escape(lead_analysis['ai_note'][:220])}\n<i>Manba: {html.escape(lead['source'])}</i>\n<b>{CHANNEL_FOOTER}</b>"[:1020]
-                                asyncio.run(_send_photo_async(img_buf, short_caption))
-                                time.sleep(2)
+                            try:
+                                img_buf = generate_gemini_news_image(lead["title"], lead["topic"])
+                                if img_buf:
+                                    short_caption = f"<b>{html.escape(lead['title'][:180])}</b>\n<b>Mazmuni:</b> {html.escape(lead_analysis['summary'][:320])}\n<b>AI izoh:</b> {html.escape(lead_analysis['ai_note'][:220])}\n<i>Manba: {html.escape(lead['source'])}</i>\n<b>{CHANNEL_FOOTER}</b>"[:1020]
+                                    asyncio.run(_send_photo_async(img_buf, short_caption))
+                                    time.sleep(2)
+                            except Exception as img_exc:
+                                logger.error("Rasm yuborishda kutilmagan xatolik, matn bilan davom etamiz: %s", img_exc)
+
                         asyncio.run(_send_text_async(message))
                         LAST_POST_SIGNATURE = current_signature
         except Exception as exc:
