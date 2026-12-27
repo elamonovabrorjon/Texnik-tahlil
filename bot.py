@@ -200,48 +200,55 @@ def fallback_uz_comment(source: str, title: str, description: str = "") -> str:
         if len(description) > 260:
             short += "..."
         return short
-    return f"{title} ({source})"
+    return f"Sarlavha bo'yicha tahlil: {title} ({source})."
 
 def summarize_with_gemini(source: str, title: str, description: str = "") -> str:
     if not GEMINI_API_KEY:
-        logger.warning("GEMINI_API_KEY topilmadi, xom mazmun ishlatilmoqda")
+        logger.warning("GEMINI_API_KEY topilmadi, zaxira matn ishlatilmoqda")
         return fallback_uz_comment(source, title, description)
 
-    try:
-        url = (
-            "https://generativelanguage.googleapis.com/v1beta/models/"
-            f"gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
-        )
-        context_block = f"\nQisqacha matn: {description}" if description else ""
-        prompt = (
-            "Quyidagi moliyaviy yangilikning ichidagi asosiy mazmunni o'zbek tilida (lotin yozuvida) "
-            "2-3 ta qisqa, aniq va tushunarli gap bilan tushuntirib ber. "
-            "Hech qachon 'Makroiqtisodiyot yo'nalishidagi yangilik' yoki 'Tech va AI yangiligi' kabi "
-            "umumiy gaplar yozma. Aynan nima bo'lgani, qanday sabab yoki raqam borligini va bozorga "
-            "qanday ta'sir qilishini yoz. Kirish so'zlari kerak emas.\n"
-            f"Manba: {source}\n"
-            f"Sarlavha: {title}{context_block}"
-        )
-        resp = requests.post(
-            url,
-            json={"contents": [{"parts": [{"text": prompt}]}]},
-            timeout=20,
-        )
-        if resp.status_code != 200:
-            logger.warning("Gemini API xato (%s): %s", resp.status_code, resp.text[:250])
-            return fallback_uz_comment(source, title, description)
+    models = ["gemini-3.5-flash-lite", "gemini-2.5-flash-lite"]
+    context_block = f"\nQisqacha matn: {description}" if description else ""
+    prompt = (
+        "Quyidagi moliyaviy yangilikning ichidagi asosiy mazmunni o'zbek tilida (lotin yozuvida) "
+        "2-3 ta qisqa, aniq va investorlar uchun tushunarli gap bilan tushuntirib ber. "
+        "Kategoriya nomini takrorlama. Nima bo'lgani, sabab/raqamlar va bozorga ta'sirini yoz. "
+        "Kirish so'zlari yozma.\n"
+        f"Manba: {source}\n"
+        f"Sarlavha: {title}{context_block}"
+    )
 
-        data = resp.json()
-        parts = (
-            data.get("candidates", [{}])[0]
-            .get("content", {})
-            .get("parts", [])
-        )
-        text = " ".join(p.get("text", "").strip() for p in parts if p.get("text")).strip()
-        return text or fallback_uz_comment(source, title, description)
-    except Exception as exc:
-        logger.warning("Gemini so'rovida istisno: %s", exc)
-        return fallback_uz_comment(source, title, description)
+    for model_name in models:
+        try:
+            url = (
+                "https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{model_name}:generateContent?key={GEMINI_API_KEY}"
+            )
+            resp = requests.post(
+                url,
+                json={"contents": [{"parts": [{"text": prompt}]}]},
+                timeout=20,
+            )
+            if resp.status_code == 404:
+                logger.warning("Gemini model topilmadi (%s), keyingisiga o'tilmoqda", model_name)
+                continue
+            if resp.status_code != 200:
+                logger.warning("Gemini API xato (%s) [%s]: %s", resp.status_code, model_name, resp.text[:250])
+                continue
+
+            data = resp.json()
+            parts = (
+                data.get("candidates", [{}])[0]
+                .get("content", {})
+                .get("parts", [])
+            )
+            text = " ".join(p.get("text", "").strip() for p in parts if p.get("text")).strip()
+            if text:
+                return text
+        except Exception as exc:
+            logger.warning("Gemini so'rovida istisno [%s]: %s", model_name, exc)
+
+    return fallback_uz_comment(source, title, description)
 
 def build_caption(source_name: str, title: str, summary_text: str, link: str) -> str:
     safe_title = html.escape(title.strip())
