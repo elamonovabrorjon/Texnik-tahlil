@@ -1,5 +1,6 @@
 import os
 import io
+import html
 import time
 import asyncio
 import logging
@@ -37,14 +38,22 @@ def get_tashkent_time():
 def clean_html(text):
     if not text:
         return ""
+    text = html.unescape(str(text))
     text = re.sub(r'<.*?>', '', text)
-    text = text.replace('&amp;', '&').replace('&quot;', '"').replace('&#39;', "'")
     return re.sub(r'\s+', ' ', text).strip()
 
 def escape_md(text):
     if not text:
         return ""
     return re.sub(r'([_*`\[])', r'\\\1', text)
+
+def sanitize_url(url):
+    if not url:
+        return ""
+    url = url.strip()
+    if url.startswith(("http://", "https://")):
+        return url.replace(")", "%29")
+    return ""
 
 def get_crypto_news_rss():
     url = "https://cointelegraph.com/rss"
@@ -55,7 +64,7 @@ def get_crypto_news_rss():
         for item in root.findall('.//item'):
             title = clean_html(item.find('title').text) if item.find('title') is not None else ""
             desc = clean_html(item.find('description').text) if item.find('description') is not None else ""
-            link = item.find('link').text if item.find('link') is not None else ""
+            link = item.find('link').text.strip() if (item.find('link') is not None and item.find('link').text) else ""
             items.append({
                 'title': title, 'description': desc, 'link': link,
                 'source': 'CoinTelegraph', 'category': 'crypto'
@@ -72,6 +81,8 @@ def get_finnhub_news():
     try:
         r = requests.get(url, timeout=12)
         data = r.json()
+        if not isinstance(data, list):
+            return []
         articles = []
         for item in data:
             if not isinstance(item, dict):
@@ -79,7 +90,7 @@ def get_finnhub_news():
             summary = clean_html(item.get('summary', '')) or clean_html(item.get('headline', ''))
             articles.append({
                 'title': clean_html(item.get('headline', '')),
-                'link': item.get('url', ''),
+                'link': (item.get('url') or '').strip(),
                 'description': summary,
                 'source': item.get('source', 'Finnhub'),
                 'category': 'stocks'
@@ -108,7 +119,7 @@ def filter_financial_news(articles):
         if not any(kw in text for kw in target_keywords):
             continue
         title_clean = art['title'].strip()
-        if title_clean in seen_titles:
+        if not title_clean or title_clean in seen_titles:
             continue
         seen_titles.add(title_clean)
         filtered.append(art)
@@ -454,7 +465,7 @@ async def continuous_news_worker():
                         await app.bot.send_photo(
                             chat_id=CHANNEL_ID,
                             photo=img_bytes,
-                            caption="📊 *Daily Market Dashboard*",
+                            caption="📊 *Daily Market Dashboard*\n\nKanal @bbloomberg_uz",
                             parse_mode='Markdown'
                         )
                         last_dashboard_update = now_ts
@@ -477,28 +488,42 @@ async def continuous_news_worker():
                     query = "bitcoin trading chart" if art['category'] == 'crypto' else "wall street stock market"
                     photo_bytes = fetch_photo_bytes(query, art['title'], art['source'], art['category'], ts_str)
 
-                    parts = [f"🇬🇧 *EN:* {escape_md(eng_summary)}"]
-                    if uz_summary:
-                        parts.append(f"🇺🇿 *UZ:* {escape_md(uz_summary)}")
-                    if ai_analysis:
-                        parts.append(f"🤖 *AI Tahlil:*\n{escape_md(ai_analysis)}")
-                    parts.append(f"🔗 Manba: {escape_md(art['source'])}")
+                    eng_part = f"🇬🇧 *English:*\n{escape_md(eng_summary)}"
+                    uz_source = uz_summary if uz_summary else eng_summary
+                    uz_part = f"🇺🇿 *O'zbekcha:*\n{escape_md(uz_source)}"
+                    ai_part = f"🤖 *AI Tahlil:*\n{escape_md(ai_analysis)}" if ai_analysis else "🤖 *AI Tahlil:*\nMa'lumot tahlil qilindi."
 
-                    caption = "\n\n━━━━━━━━━━━━━━━━━━━━\n\n".join(parts)
+                    safe_source = escape_md(art['source'])
+                    safe_link = sanitize_url(link)
+                    if safe_link:
+                        source_part = f"🔗 *Manba:* [{safe_source}]({safe_link})"
+                    else:
+                        source_part = f"🔗 *Manba:* {safe_source}"
+
+                    channel_footer = "\n\nKanal @bbloomberg_uz"
+
+                    caption = (
+                        f"{eng_part}\n\n━━━━━━━━━━━━━━━━━━━━\n\n"
+                        f"{uz_part}\n\n━━━━━━━━━━━━━━━━━━━━\n\n"
+                        f"{ai_part}\n\n━━━━━━━━━━━━━━━━━━━━\n\n"
+                        f"{source_part}{channel_footer}"
+                    )
 
                     try:
                         if len(caption) <= 1024:
                             await app.bot.send_photo(
-                                chat_id=CHANNEL_ID, photo=photo_bytes, caption=caption, parse_mode='Markdown'
+                                chat_id=CHANNEL_ID, photo=photo_bytes,
+                                caption=caption, parse_mode='Markdown'
                             )
                         else:
                             await app.bot.send_photo(
                                 chat_id=CHANNEL_ID, photo=photo_bytes,
-                                caption=f"🔗 Manba: {escape_md(art['source'])}",
+                                caption=source_part + channel_footer,
                                 parse_mode='Markdown'
                             )
                             await app.bot.send_message(
-                                chat_id=CHANNEL_ID, text=caption[:4096], parse_mode='Markdown'
+                                chat_id=CHANNEL_ID, text=caption[:4096],
+                                parse_mode='Markdown', disable_web_page_preview=True
                             )
                         processed_links.add(link)
                         await asyncio.sleep(5)
