@@ -1,95 +1,180 @@
 import asyncio
+import datetime
+import io
 import logging
 import os
-from typing import Any
+import threading
+import time
 
-import aiohttp
-from dotenv import load_dotenv
+from apscheduler.schedulers.background import BackgroundScheduler
+from flask import Flask
+import matplotlib.pyplot as plt
+import pytz
 from telegram import Bot
-
-load_dotenv()
+from telegram.constants import ParseMode
+import yfinance as yf
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s",
 )
-logger = logging.getLogger("auto_poster")
+logger = logging.getLogger("bloomberg_uz")
+
+app = Flask(__name__)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 CHANNEL_ID = os.getenv("CHANNEL_ID", "").strip()
-FEED_URL = os.getenv("FEED_URL", "").strip()  # JSON ko'rinishidagi manba URL
-AUTO_POST_ENABLED = os.getenv("AUTO_POST_ENABLED", "false").strip().lower() == "true"
-POLL_INTERVAL = int(os.getenv("POLL_INTERVAL", "30"))  # Soat kutmasdan tekshirish oralig'i (sekund)
+PORT = int(os.getenv("PORT", "10000"))
+TZ = pytz.timezone("Asia/Tashkent")
+
+LAST_TICKERS = []
+_JOB_LOCK = threading.Lock()
 
 
-async def fetch_items(session: aiohttp.ClientSession, url: str) -> list[dict[str, Any]]:
-    async with session.get(url, timeout=aiohttp.ClientTimeout(total=15)) as resp:
-        resp.raise_for_status()
-        data = await resp.json()
-        if isinstance(data, list):
-            return data
-        if isinstance(data, dict) and isinstance(data.get("items"), list):
-            return data["items"]
-        return []
+@app.route("/")
+def health_check():
+    return "Bot is running", 200
 
 
-def format_message(item: dict[str, Any]) -> str:
-    title = item.get("title") or item.get("symbol") or "Yangi xabar"
-    body = item.get("text") or item.get("summary") or ""
-    link = item.get("url") or ""
-    parts = [f"<b>{title}</b>"]
-    if body:
-        parts.append(body)
-    if link:
-        parts.append(f'<a href="{link}">Batafsil</a>')
-    return "\n\n".join(parts)
+def get_market_movers():
+    tickers = ["AAPL", "NVDA", "MSFT", "AMZN", "GOOGL", "META", "TSLA", "BRK-B", "JPM", "V"]
+    data = yf.download(tickers, period="5d", group_by="ticker", progress=False, threads=False)
+
+    movers = []
+    for ticker in tickers:
+        try:
+            df = data[ticker] if hasattr(data, "__getitem__") and ticker in data else None
+            if df is None or df.empty or len(df) < 2:
+                continue
+            close_series = df["Close"].dropna()
+            if len(close_series) < 2:
+                continue
+            close_price = float(close_series.iloc[-1])
+            prev_close = float(close_series.iloc[-2])
+            if prev_close == 0:
+                continue
+            change_pct = ((close_price - prev_close) / prev_close) * 100
+            movers.append(
+                {
+                    "ticker": ticker,
+                    "price": round(close_price, 2),
+                    "change": round(change_pct, 2),
+                }
+            )
+        except Exception as exc:
+            logger.error("%s tahlilida xatolik: %s", ticker, exc)
+
+    movers.sort(key=lambda x: abs(x["change"]), reverse=True)
+    return movers[:5]
 
 
-async def run_poster() -> None:
-    if not BOT_TOKEN or not CHANNEL_ID:
-        raise RuntimeError("BOT_TOKEN va CHANNEL_ID environment o'zgaruvchilarini kiriting.")
+def generate_chart(movers):
+    fig, ax = plt.subplots(figsize=(10, 5.625))
+    fig.patch.set_facecolor("#0B0F19")
+    ax.set_facecolor("#0B0F19")
 
-    bot = Bot(token=BOT_TOKEN)
-    seen_ids: set[str] = set()
-    first_run = True
+    tickers = [m["ticker"] for m in movers]
+    changes = [m["change"] for m in movers]
+    colors = ["#00C853" if c >= 0 else "#FF3B30" for c in changes]
 
-    logger.info("AUTO_POST_ENABLED=%s | POLL_INTERVAL=%ss", AUTO_POST_ENABLED, POLL_INTERVAL)
+    bars = ax.barh(tickers, changes, color=colors, height=0.5)
+    for bar, change in zip(bars, changes):
+        width = bar.get_width()
+        x_pos = width + 0.4 if width >= 0 else width - 0.4
+        ax.text(
+            x_pos,
+            bar.get_y() + bar.get_height() / 2,
+            f"{change:+.1f}%",
+            va="center",
+            ha="left" if width >= 0 else "right",
+            color="white",
+            fontsize=11,
+            fontweight="bold",
+        )
 
-    async with aiohttp.ClientSession() as session:
-        while True:
-            try:
-                if AUTO_POST_ENABLED and FEED_URL:
-                    items = await fetch_items(session, FEED_URL)
+    ax.axvline(0, color="white", linestyle="--", alpha=0.5)
+    min_c = min(changes) if changes else -5
+    max_c = max(changes) if changes else 5
+    ax.set_xlim(min_c - 3.5, max_c + 3.5)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.spines["left"].set_color("white")
+    ax.spines["bottom"].set_color("white")
+    ax.tick_params(colors="white", labelsize=11)
+    ax.set_title("BOZOR HARAKATI", color="white", fontsize=14, pad=16, fontweight="bold")
+    plt.tight_layout()
 
-                    # Birinchi ishga tushishda eski oqimni kanalga to'kmaslik uchun belgilab olish
-                    if first_run:
-                        for item in items:
-                            item_id = str(item.get("id") or item.get("hash") or item.get("title") or "")
-                            if item_id:
-                                seen_ids.add(item_id)
-                        first_run = False
-                        logger.info("Boshlang'ich holat yuklandi: %d ta yozuv", len(seen_ids))
-                    else:
-                        for item in items:
-                            item_id = str(item.get("id") or item.get("hash") or item.get("title") or "")
-                            if not item_id or item_id in seen_ids:
-                                continue
-                            seen_ids.add(item_id)
-                            msg = format_message(item)
-                            await bot.send_message(
-                                chat_id=CHANNEL_ID,
-                                text=msg,
-                                parse_mode="HTML",
-                                disable_web_page_preview=True,
-                            )
-                            logger.info("Yangi xabar yuborildi: %s", item_id)
-                elif not AUTO_POST_ENABLED:
-                    logger.debug("AUTO_POST_ENABLED=false, kutilmoqda...")
-            except Exception as exc:
-                logger.error("Tekshirish/yuborishda xatolik: %s", exc)
+    buf = io.BytesIO()
+    plt.savefig(buf, format="png", dpi=150, facecolor=fig.get_facecolor(), edgecolor="none")
+    buf.seek(0)
+    plt.close(fig)
+    return buf
 
-            await asyncio.sleep(POLL_INTERVAL)
+
+def format_text(movers):
+    now_str = datetime.datetime.now(TZ).strftime("%d-%m-%Y %H:%M")
+    lines = [f"<b>BOZOR TAHLILI</b>", f"<i>Sana: {now_str} (Toshkent)</i>", ""]
+    for m in movers:
+        icon = "🟢" if m["change"] >= 0 else "🔴"
+        lines.append(f"{icon} <b>{m['ticker']}</b>: ${m['price']} ({m['change']:+}%)")
+    return "\n".join(lines)
+
+
+async def _send_photo_async(token, chat_id, photo_buf, caption):
+    bot = Bot(token=token)
+    async with bot:
+        await bot.send_photo(
+            chat_id=chat_id,
+            photo=photo_buf,
+            caption=caption,
+            parse_mode=ParseMode.HTML,
+        )
+
+
+def job_routine(force=False):
+    global LAST_TICKERS
+    if not _JOB_LOCK.acquire(blocking=False):
+        logger.info("Oldingi tekshiruv hali tugamagan, o'tkazib yuborildi.")
+        return
+
+    try:
+        if not BOT_TOKEN or not CHANNEL_ID:
+            logger.error("BOT_TOKEN yoki CHANNEL_ID sozlanmagan.")
+            return
+
+        movers = get_market_movers()
+        if not movers:
+            logger.warning("Bozor ma'lumotlari qaytmadi.")
+            return
+
+        current_tickers = [f"{m['ticker']}:{m['change']}" for m in movers]
+        if not force and current_tickers == LAST_TICKERS:
+            logger.info("O'zgarish yo'q, kanalga qayta yuborilmadi.")
+            return
+
+        chart_buf = generate_chart(movers)
+        caption = format_text(movers)
+
+        asyncio.run(_send_photo_async(BOT_TOKEN, CHANNEL_ID, chart_buf, caption))
+        LAST_TICKERS = current_tickers
+        logger.info("Kanalga grafik va hisobot yuborildi.")
+    except Exception as exc:
+        logger.error("job_routine xatosi: %s", exc)
+    finally:
+        _JOB_LOCK.release()
+
+
+def _start_background_jobs():
+    scheduler = BackgroundScheduler(timezone=TZ)
+    scheduler.add_job(job_routine, "cron", hour=9, minute=0, id="morning_report", replace_existing=True)
+    scheduler.add_job(job_routine, "cron", hour=18, minute=0, id="evening_report", replace_existing=True)
+    scheduler.start()
+
+    time.sleep(2)
+    job_routine(force=True)
 
 
 if __name__ == "__main__":
-    asyncio.run(run_poster())
+    logger.info("Server ishga tushmoqda, PORT=%s", PORT)
+    threading.Thread(target=_start_background_jobs, daemon=True).start()
+    app.run(host="0.0.0.0", port=PORT)
