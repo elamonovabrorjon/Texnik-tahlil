@@ -35,6 +35,7 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_TEXT_MODEL = os.getenv("GEMINI_TEXT_MODEL", "gemini-3.5-flash-lite").strip()
 GEMINI_IMAGE_MODEL = os.getenv("GEMINI_IMAGE_MODEL", "gemini-3.5-flash-lite").strip()
 ENABLE_IMAGE_GEN = os.getenv("ENABLE_IMAGE_GEN", "false").strip().lower() in ("1", "true", "yes")
+POLL_INTERVAL_SEC = int(os.getenv("POLL_INTERVAL_SEC", "1800"))
 PORT = int(os.getenv("PORT", "10000"))
 CHANNEL_FOOTER = "Kanal: @bbloomberg_uz"
 TZ = pytz.timezone("Asia/Tashkent")
@@ -50,6 +51,15 @@ SKIP_PHRASES = [
     "my daughter", "my son", "forever home", "moneyist", "earns $",
     "lives rent-free", "401(k)", "retirement", "retired", "dear ",
     "vacation", "recipe", "diet", "exercise", "airfare",
+]
+
+# Qayta-qayta chiqib jonga tekkan sarlavhalar (restart bo'lsa ham bloklanadi)
+BLOCKED_TITLE_PREFIXES = [
+    "jobless claims fall to lowest level since mid-may",
+    "bitcoin s government adoption came with a hefty price",
+    "bitcoin’s government adoption came with a hefty price",
+    "us crypto regulation the year in review",
+    "eu s mica crypto register shows cracks",
 ]
 
 
@@ -288,6 +298,11 @@ def _news_keys(title: str):
     )
 
 
+def _is_blocked_title(title: str) -> bool:
+    norm = " ".join(re.findall(r"[a-z0-9]+", (title or "").lower()))
+    return any(norm.startswith(p) for p in BLOCKED_TITLE_PREFIXES)
+
+
 def _fetch_xml(url, timeout=15):
     req = urllib.request.Request(
         url,
@@ -413,6 +428,8 @@ def get_global_news(limit=3):
                 if t_el is None or not t_el.text:
                     continue
                 title = t_el.text.strip()
+                if _is_blocked_title(title):
+                    continue
                 desc = _clean_html(d_el.text) if d_el is not None else ""
                 low = (title + " " + desc).lower()
                 if any(p in low for p in SKIP_PHRASES):
@@ -489,7 +506,7 @@ def continuous_news_worker():
                 news = get_global_news(limit=3)
                 if not news:
                     logger.info("Yangi (DB'da yo'q) yangilik topilmadi.")
-                    time.sleep(300)
+                    time.sleep(POLL_INTERVAL_SEC)
                     continue
 
                 movers = get_market_movers()
@@ -498,7 +515,7 @@ def continuous_news_worker():
                 include_movers = bool(movers and movers_sig != last_movers)
 
                 now_str = datetime.datetime.now(TZ).strftime("%d.%m.%Y %H:%M")
-                lines = ["<b>GLOBAL MOLIYAVIY DAYJEST v3.1</b>", f"<i>{now_str} (Toshkent)</i>", ""]
+                lines = ["<b>GLOBAL MOLIYAVIY DAYJEST v3.2</b>", f"<i>{now_str} (Toshkent)</i>", ""]
 
                 if include_movers:
                     lines.append("<b>Bozor harakati:</b>")
@@ -546,16 +563,16 @@ def continuous_news_worker():
                     _set_meta("last_movers_sig", movers_sig)
         except Exception as exc:
             logger.error("Worker xatosi: %s", exc)
-        time.sleep(300)
+        time.sleep(POLL_INTERVAL_SEC)
 
 
 _init_db()
 
 if __name__ == "__main__":
     logger.info(
-        "Bot v3.1 ishga tushmoqda, PORT=%s, ADMIN_ID=%s, TEXT_MODEL=%s, IMAGE_GEN=%s",
+        "Bot v3.2 ishga tushmoqda, PORT=%s, INTERVAL=%ss, TEXT_MODEL=%s, IMAGE_GEN=%s",
         PORT,
-        ADMIN_ID,
+        POLL_INTERVAL_SEC,
         GEMINI_TEXT_MODEL,
         ENABLE_IMAGE_GEN,
     )
