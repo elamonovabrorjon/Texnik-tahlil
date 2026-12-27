@@ -48,8 +48,10 @@ BTN_CONGRESS_MEMBERS = "Kongress ishtirokchilari"
 BTN_VIP_PORTFOLIO = "Investorlar portfeli (VIP)"
 BTN_VIP_TEACHER = "VIP Ustoz rejimi"
 BTN_CHANNEL_POST = "📢 Kanalga yozish"
+BTN_CANCEL = "❌ Bekor qilish"
 
 USER_STATE = {}
+DRAFT_POSTS = {}
 STATE_LOCK = threading.Lock()
 DB_LOCK = threading.Lock()
 WORKER_LOCK = threading.Lock()
@@ -151,20 +153,90 @@ def _toggle_user_lang(user_id: int) -> str:
     return nxt
 
 
-def _build_main_keyboard(is_admin: bool) -> ReplyKeyboardMarkup:
+def _format_by_lang(text_lat: str, text_cyr: str, lang: str) -> str:
+    return text_cyr if lang == "cyr" else text_lat
+
+
+def _build_main_keyboard(is_admin: bool, lang: str = "lat") -> ReplyKeyboardMarkup:
     rows = [
-        [KeyboardButton(BTN_PORTFOLIO), KeyboardButton(BTN_CONGRESS_TRADES)],
-        [KeyboardButton(BTN_MARKET_SUMMARY), KeyboardButton(BTN_LANG_TOGGLE)],
-        [KeyboardButton(BTN_COMPETITORS), KeyboardButton(BTN_CONGRESS_MEMBERS)],
+        [
+            KeyboardButton(_format_by_lang(BTN_PORTFOLIO, "Инвесторлар портфели", lang)),
+            KeyboardButton(_format_by_lang(BTN_CONGRESS_TRADES, "Конгресс савдолари", lang)),
+        ],
+        [
+            KeyboardButton(_format_by_lang(BTN_MARKET_SUMMARY, "Бозор хулосаси", lang)),
+            KeyboardButton(BTN_LANG_TOGGLE),
+        ],
+        [
+            KeyboardButton(_format_by_lang(BTN_COMPETITORS, "Рақобат таҳлили", lang)),
+            KeyboardButton(_format_by_lang(BTN_CONGRESS_MEMBERS, "Конгресс иштирокчилари", lang)),
+        ],
     ]
     if is_admin:
-        rows.append([KeyboardButton(BTN_VIP_PORTFOLIO), KeyboardButton(BTN_VIP_TEACHER)])
-        rows.append([KeyboardButton(BTN_CHANNEL_POST)])
+        rows.append([
+            KeyboardButton(_format_by_lang(BTN_VIP_PORTFOLIO, "Инвесторлар портфели (VIP)", lang)),
+            KeyboardButton(_format_by_lang(BTN_VIP_TEACHER, "VIP Устоз режими", lang)),
+        ])
+        rows.append([
+            KeyboardButton(_format_by_lang(BTN_CHANNEL_POST, "📢 Каналга ёзиш", lang)),
+        ])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
 
-def _format_by_lang(text_lat: str, text_cyr: str, lang: str) -> str:
-    return text_cyr if lang == "cyr" else text_lat
+def _build_cancel_keyboard(lang: str = "lat") -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [[KeyboardButton(_format_by_lang(BTN_CANCEL, "❌ Бекор қилиш", lang))]],
+        resize_keyboard=True,
+    )
+
+
+def _build_quick_inline_keyboard(is_admin: bool, lang: str = "lat") -> InlineKeyboardMarkup:
+    rows = [
+        [
+            InlineKeyboardButton(
+                _format_by_lang("Portfel", "Портфел", lang),
+                callback_data="sec:portfolio",
+            ),
+            InlineKeyboardButton(
+                _format_by_lang("Bozor", "Бозор", lang),
+                callback_data="sec:market",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                _format_by_lang("Kongress savdo", "Конгресс савдо", lang),
+                callback_data="sec:congress_trades",
+            ),
+            InlineKeyboardButton(
+                _format_by_lang("Raqobat", "Рақобат", lang),
+                callback_data="sec:competitors",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                BTN_LANG_TOGGLE,
+                callback_data="sec:lang",
+            ),
+        ],
+    ]
+    if is_admin:
+        rows.append([
+            InlineKeyboardButton(
+                _format_by_lang(BTN_CHANNEL_POST, "📢 Каналга ёзиш", lang),
+                callback_data="admin_post",
+            ),
+        ])
+        rows.append([
+            InlineKeyboardButton(
+                _format_by_lang("VIP Portfel", "VIP Портфел", lang),
+                callback_data="sec:vip_portfolio",
+            ),
+            InlineKeyboardButton(
+                _format_by_lang("VIP Ustoz", "VIP Устоз", lang),
+                callback_data="sec:vip_teacher",
+            ),
+        ])
+    return InlineKeyboardMarkup(rows)
 
 
 def _run_async(coro):
@@ -177,7 +249,7 @@ def _run_async(coro):
 
 async def _send_channel_text_async(text, reply_markup=None):
     if not BOT_TOKEN or not CHANNEL_ID:
-        return
+        raise RuntimeError("BOT_TOKEN yoki CHANNEL_ID sozlanmagan.")
     bot = Bot(token=BOT_TOKEN)
     async with bot:
         await bot.send_message(
@@ -203,20 +275,49 @@ async def _send_private_text_async(chat_id, text, reply_markup=None):
         )
 
 
-async def _answer_callback_async(callback_query_id, text=None):
-    if not BOT_TOKEN:
+async def _answer_callback_async(callback_query_id, text=None, show_alert=False):
+    if not BOT_TOKEN or not callback_query_id:
         return
     bot = Bot(token=BOT_TOKEN)
     async with bot:
-        await bot.answer_callback_query(callback_query_id=callback_query_id, text=text)
+        await bot.answer_callback_query(
+            callback_query_id=callback_query_id,
+            text=text,
+            show_alert=show_alert,
+        )
+
+
+def _normalize_button_action(text: str) -> str:
+    t = (text or "").strip().lower()
+    if t in {"til / тил (lotin/kirill)", "til", "тил"}:
+        return "lang"
+    if t in {"investorlar portfeli", "инвесторлар портфели"}:
+        return "portfolio"
+    if t in {"kongress savdolari", "конгресс савдолари"}:
+        return "congress_trades"
+    if t in {"bozor xulosasi", "бозор хулосаси"}:
+        return "market"
+    if t in {"raqobat tahlili", "рақобат таҳлили"}:
+        return "competitors"
+    if t in {"kongress ishtirokchilari", "конгресс иштирокчилари"}:
+        return "congress_members"
+    if t in {"investorlar portfeli (vip)", "инвесторлар портфели (vip)"}:
+        return "vip_portfolio"
+    if t in {"vip ustoz rejimi", "vip устоз режими"}:
+        return "vip_teacher"
+    if t in {"📢 kanalga yozish", "📢 каналга ёзиш", "kanalga yozish", "каналга ёзиш"}:
+        return "admin_post"
+    if t in {"❌ bekor qilish", "❌ бекор қилиш", "bekor qilish", "бекор қилиш"}:
+        return "cancel"
+    return ""
 
 
 def _send_admin_post_prompt(chat_id: int, is_admin: bool, lang: str):
-    kb = _build_main_keyboard(is_admin)
+    kb = _build_main_keyboard(is_admin, lang)
     if not is_admin:
         msg = _format_by_lang(
-            "Bu bo‘lim faqat admin uchun.",
-            "Бу бўлим фақат админ учун.",
+            "Bu bo‘lim faqat admin uchun (ADMIN_ID ni tekshiring).",
+            "Бу бўлим фақат админ учун (ADMIN_ID ни текширинг).",
             lang,
         )
         _run_async(_send_private_text_async(chat_id, msg, reply_markup=kb))
@@ -224,11 +325,103 @@ def _send_admin_post_prompt(chat_id: int, is_admin: bool, lang: str):
     with STATE_LOCK:
         USER_STATE[chat_id] = "WAITING_POST_TEXT"
     msg = _format_by_lang(
-        "Kanalga yuboriladigan xabar matnini yozing (bekor qilish uchun /start).",
-        "Каналга юбориладиган хабар матнини ёзинг (бекор қилиш учун /start).",
+        "📢 Kanalga yuboriladigan xabar matnini yozing.\nBekor qilish uchun <b>❌ Bekor qilish</b> yoki /start bosing.",
+        "📢 Каналга юбориладиган хабар матнини ёзинг.\nБекор қилиш учун <b>❌ Бекор қилиш</b> ёки /start босинг.",
         lang,
     )
-    _run_async(_send_private_text_async(chat_id, msg, reply_markup=kb))
+    _run_async(
+        _send_private_text_async(
+            chat_id,
+            msg,
+            reply_markup=_build_cancel_keyboard(lang),
+        )
+    )
+
+
+def _dispatch_section_action(chat_id: int, user_id: int, action: str, is_admin: bool, lang: str):
+    kb = _build_main_keyboard(is_admin, lang)
+
+    if action == "admin_post":
+        _send_admin_post_prompt(chat_id, is_admin, lang)
+        return
+
+    if action == "cancel":
+        with STATE_LOCK:
+            USER_STATE.pop(chat_id, None)
+            DRAFT_POSTS.pop(chat_id, None)
+        out = _format_by_lang(
+            "Amal bekor qilindi.",
+            "Амал бекор қилинди.",
+            lang,
+        )
+        _run_async(_send_private_text_async(chat_id, out, reply_markup=kb))
+        return
+
+    if action == "lang":
+        new_lang = _toggle_user_lang(user_id)
+        new_kb = _build_main_keyboard(is_admin, new_lang)
+        reply = (
+            "Кирилл режими ёқилди."
+            if new_lang == "cyr"
+            else "Lotin rejimi yoqildi."
+        )
+        _run_async(_send_private_text_async(chat_id, reply, reply_markup=new_kb))
+        return
+
+    if action == "portfolio":
+        out = _format_by_lang(
+            "<b>Investorlar portfeli</b>\n13F va institutsional kuzatuv bo‘limi faol.",
+            "<b>Инвесторлар портфели</b>\n13F ва институционал кузатув бўлими фаол.",
+            lang,
+        )
+    elif action == "congress_trades":
+        out = _format_by_lang(
+            "<b>Kongress savdolari</b>\nAQSh Kongressi a’zolarining oshkor etilgan bitimlari bo‘limi faol.",
+            "<b>Конгресс савдолари</b>\nАҚШ Конгресси аъзоларининг ошкор этилган битимлари бўлими фаол.",
+            lang,
+        )
+    elif action == "market":
+        out = _format_by_lang(
+            "<b>Bozor xulosasi</b>\nRSS + Gemini oqimi fon rejimida ishlamoqda. Darhol kanalga yuborish uchun <b>📢 Kanalga yozish</b> tugmasidan foydalaning.",
+            "<b>Бозор хулосаси</b>\nRSS + Gemini оқими фон режимида ишламоқда. Дарҳол каналга юбориш учун <b>📢 Каналга ёзиш</b> тугмасидан фойдаланинг.",
+            lang,
+        )
+    elif action == "competitors":
+        out = _format_by_lang(
+            "<b>Raqobat tahlili</b>\nSektor va raqobatchilar taqqoslash bo‘limi faol.",
+            "<b>Рақобат таҳлили</b>\nСектор ва рақобатчилар таққослаш бўлими фаол.",
+            lang,
+        )
+    elif action == "congress_members":
+        out = _format_by_lang(
+            "<b>Kongress ishtirokchilari</b>\nRo‘yxat va faollik monitoringi bo‘limi faol.",
+            "<b>Конгресс иштирокчилари</b>\nРўйхат ва фаоллик мониторинги бўлими фаол.",
+            lang,
+        )
+    elif action == "vip_portfolio":
+        out = (
+            _format_by_lang(
+                "<b>VIP Investorlar portfeli</b>\nAdmin rejimi ochildi.",
+                "<b>VIP Инвесторлар портфели</b>\nАдмин режими очилди.",
+                lang,
+            )
+            if is_admin
+            else _format_by_lang("Ruxsat yo‘q.", "Рухсат йўқ.", lang)
+        )
+    elif action == "vip_teacher":
+        out = (
+            _format_by_lang(
+                "<b>VIP Ustoz rejimi</b>\nDars va tahlil rejimi faollashtirildi.",
+                "<b>VIP Устоз режими</b>\nДарс ва таҳлил режими фаоллаштирилди.",
+                lang,
+            )
+            if is_admin
+            else _format_by_lang("Ruxsat yo‘q.", "Рухсат йўқ.", lang)
+        )
+    else:
+        return
+
+    _run_async(_send_private_text_async(chat_id, out, reply_markup=kb))
 
 
 @app.route("/", methods=["GET", "POST"])
@@ -242,20 +435,66 @@ def webhook():
             cq_id = cq.get("id")
             from_id = cq.get("from", {}).get("id")
             chat_id = cq.get("message", {}).get("chat", {}).get("id")
-            cb_data = cq.get("data")
+            cb_data = (cq.get("data") or "").strip()
             is_admin = bool(ADMIN_ID and from_id == ADMIN_ID)
             lang = _get_user_lang(from_id or chat_id or 0)
 
             try:
-                _run_async(_answer_callback_async(cq_id))
+                if cb_data == "admin_post":
+                    _run_async(_answer_callback_async(cq_id, "Kanalga yozish rejimi"))
+                    if chat_id:
+                        _send_admin_post_prompt(chat_id, is_admin, lang)
+                elif cb_data == "confirm_post" and chat_id:
+                    if not is_admin:
+                        _run_async(_answer_callback_async(cq_id, "Ruxsat yo‘q", show_alert=True))
+                        return "ok", 200
+                    with STATE_LOCK:
+                        draft = DRAFT_POSTS.pop(chat_id, None)
+                        USER_STATE.pop(chat_id, None)
+                    if not draft:
+                        _run_async(_answer_callback_async(cq_id, "Qoralama topilmadi"))
+                        return "ok", 200
+                    forward_text = (
+                        f"<b>Admin xabari:</b>\n\n{html.escape(draft)}\n\n{CHANNEL_FOOTER}"
+                    )
+                    _run_async(_send_channel_text_async(forward_text))
+                    _run_async(_answer_callback_async(cq_id, "Kanalga yuborildi!"))
+                    done_msg = _format_by_lang(
+                        "Xabar kanalga muvaffaqiyatli yuborildi.",
+                        "Хабар каналга муваффақиятли юборилди.",
+                        lang,
+                    )
+                    _run_async(
+                        _send_private_text_async(
+                            chat_id,
+                            done_msg,
+                            reply_markup=_build_main_keyboard(is_admin, lang),
+                        )
+                    )
+                elif cb_data == "cancel_post" and chat_id:
+                    with STATE_LOCK:
+                        DRAFT_POSTS.pop(chat_id, None)
+                        USER_STATE.pop(chat_id, None)
+                    _run_async(_answer_callback_async(cq_id, "Bekor qilindi"))
+                    _run_async(
+                        _send_private_text_async(
+                            chat_id,
+                            _format_by_lang("Yuborish bekor qilindi.", "Юбориш бекор қилинди.", lang),
+                            reply_markup=_build_main_keyboard(is_admin, lang),
+                        )
+                    )
+                elif cb_data.startswith("sec:") and chat_id:
+                    action = cb_data.split(":", 1)[1]
+                    _run_async(_answer_callback_async(cq_id))
+                    _dispatch_section_action(chat_id, from_id or chat_id, action, is_admin, lang)
+                else:
+                    _run_async(_answer_callback_async(cq_id))
             except Exception as exc:
                 logger.error("Callback javob xatosi: %s", exc)
-
-            if cb_data == "admin_post" and chat_id:
                 try:
-                    _send_admin_post_prompt(chat_id, is_admin, lang)
-                except Exception as exc:
-                    logger.error("Admin so'rov xatosi: %s", exc)
+                    _run_async(_answer_callback_async(cq_id, f"Xato: {exc}", show_alert=True))
+                except Exception:
+                    pass
             return "ok", 200
 
         if "message" in data:
@@ -269,126 +508,63 @@ def webhook():
 
             is_admin = bool(ADMIN_ID and from_id == ADMIN_ID)
             lang = _get_user_lang(from_id)
-            kb = _build_main_keyboard(is_admin)
+            kb = _build_main_keyboard(is_admin, lang)
 
             try:
                 if text == "/start":
                     with STATE_LOCK:
                         USER_STATE.pop(chat_id, None)
+                        DRAFT_POSTS.pop(chat_id, None)
                     greeting = _format_by_lang(
                         "Salom! Kerakli bo‘limni tanlang.",
                         "Салом! Керакли бўлимни танланг.",
                         lang,
                     )
-                    inline_kb = (
-                        InlineKeyboardMarkup(
-                            [[InlineKeyboardButton(BTN_CHANNEL_POST, callback_data="admin_post")]]
-                        )
-                        if is_admin
-                        else None
-                    )
+                    inline_kb = _build_quick_inline_keyboard(is_admin, lang)
                     _run_async(_send_private_text_async(chat_id, greeting, reply_markup=kb))
-                    if inline_kb:
-                        _run_async(
-                            _send_private_text_async(
-                                chat_id,
-                                "Tezkor boshqaruv:",
-                                reply_markup=inline_kb,
-                            )
+                    _run_async(
+                        _send_private_text_async(
+                            chat_id,
+                            _format_by_lang("Tezkor boshqaruv:", "Тезкор бошқарув:", lang),
+                            reply_markup=inline_kb,
                         )
+                    )
                     return "ok", 200
 
-                if text == BTN_CHANNEL_POST:
-                    _send_admin_post_prompt(chat_id, is_admin, lang)
+                action = _normalize_button_action(text)
+                if action == "cancel":
+                    _dispatch_section_action(chat_id, from_id, "cancel", is_admin, lang)
                     return "ok", 200
 
                 if is_admin:
                     with STATE_LOCK:
                         state = USER_STATE.get(chat_id)
-                    if state == "WAITING_POST_TEXT" and text:
+                    if state == "WAITING_POST_TEXT" and text and not action:
                         with STATE_LOCK:
                             USER_STATE.pop(chat_id, None)
-                        forward_text = (
-                            f"<b>Admin xabari:</b>\n\n{html.escape(text)}\n\n{CHANNEL_FOOTER}"
-                        )
-                        _run_async(_send_channel_text_async(forward_text))
-                        done_msg = _format_by_lang(
-                            "Xabar kanalga muvaffaqiyatli yuborildi.",
-                            "Хабар каналга муваффақиятли юборилди.",
+                            DRAFT_POSTS[chat_id] = text
+                        confirm_kb = InlineKeyboardMarkup([
+                            [
+                                InlineKeyboardButton(
+                                    _format_by_lang("✅ Kanalga yuborish", "✅ Каналга юбориш", lang),
+                                    callback_data="confirm_post",
+                                ),
+                                InlineKeyboardButton(
+                                    _format_by_lang("❌ Bekor qilish", "❌ Бекор қилиш", lang),
+                                    callback_data="cancel_post",
+                                ),
+                            ]
+                        ])
+                        preview = _format_by_lang(
+                            f"<b>Tasdiqlang — kanalga yuborilsinmi?</b>\n\n{html.escape(text)}",
+                            f"<b>Тасдиқланг — каналга юборилсинми?</b>\n\n{html.escape(text)}",
                             lang,
                         )
-                        _run_async(_send_private_text_async(chat_id, done_msg, reply_markup=kb))
+                        _run_async(_send_private_text_async(chat_id, preview, reply_markup=confirm_kb))
                         return "ok", 200
 
-                if text == BTN_LANG_TOGGLE:
-                    new_lang = _toggle_user_lang(from_id)
-                    reply = (
-                        "Кирилл режими ёқилди."
-                        if new_lang == "cyr"
-                        else "Lotin rejimi yoqildi."
-                    )
-                    _run_async(
-                        _send_private_text_async(
-                            chat_id, reply, reply_markup=_build_main_keyboard(is_admin)
-                        )
-                    )
-                elif text == BTN_PORTFOLIO:
-                    out = _format_by_lang(
-                        "Investorlar portfeli bo‘limi faol (13F/institutsional kuzatuv).",
-                        "Инвесторлар портфели бўлими фаол (13F/институционал кузатув).",
-                        lang,
-                    )
-                    _run_async(_send_private_text_async(chat_id, out, reply_markup=kb))
-                elif text == BTN_CONGRESS_TRADES:
-                    out = _format_by_lang(
-                        "Kongress savdolari bo‘limi faol.",
-                        "Конгресс савдолари бўлими фаол.",
-                        lang,
-                    )
-                    _run_async(_send_private_text_async(chat_id, out, reply_markup=kb))
-                elif text == BTN_MARKET_SUMMARY:
-                    out = _format_by_lang(
-                        "Bozor xulosasi: real-time RSS + Gemini oqimi @bbloomberg_uz kanaliga yuborilmoqda.",
-                        "Бозор хулосаси: real-time RSS + Gemini оқими @bbloomberg_uz каналига юборилмоқда.",
-                        lang,
-                    )
-                    _run_async(_send_private_text_async(chat_id, out, reply_markup=kb))
-                elif text == BTN_COMPETITORS:
-                    out = _format_by_lang(
-                        "Raqobat tahlili bo‘limi faol.",
-                        "Рақобат таҳлили бўлими фаол.",
-                        lang,
-                    )
-                    _run_async(_send_private_text_async(chat_id, out, reply_markup=kb))
-                elif text == BTN_CONGRESS_MEMBERS:
-                    out = _format_by_lang(
-                        "Kongress ishtirokchilari bo‘limi faol.",
-                        "Конгресс иштирокчилари бўлими фаол.",
-                        lang,
-                    )
-                    _run_async(_send_private_text_async(chat_id, out, reply_markup=kb))
-                elif text == BTN_VIP_PORTFOLIO:
-                    out = (
-                        _format_by_lang(
-                            "VIP Investorlar portfeli ochildi.",
-                            "VIP Инвесторлар портфели очилди.",
-                            lang,
-                        )
-                        if is_admin
-                        else _format_by_lang("Ruxsat yo‘q.", "Рухсат йўқ.", lang)
-                    )
-                    _run_async(_send_private_text_async(chat_id, out, reply_markup=kb))
-                elif text == BTN_VIP_TEACHER:
-                    out = (
-                        _format_by_lang(
-                            "VIP Ustoz rejimi faollashtirildi.",
-                            "VIP Устоз режими фаоллаштирилди.",
-                            lang,
-                        )
-                        if is_admin
-                        else _format_by_lang("Ruxsat yo‘q.", "Рухсат йўқ.", lang)
-                    )
-                    _run_async(_send_private_text_async(chat_id, out, reply_markup=kb))
+                if action:
+                    _dispatch_section_action(chat_id, from_id, action, is_admin, lang)
             except Exception as exc:
                 logger.error("Message handler xatosi: %s", exc)
 
@@ -481,7 +657,7 @@ def explain_news_with_gemini(title, desc, topic):
         f"Matn: {desc}\n\n"
         "FAQAT 3 qator qaytar:\n"
         "SARLAVHA: ...\n"
-        "MAZMUH: ...\n"
+        "MAZMUNI: ...\n"
         "IZOH: ..."
     )
     try:
@@ -591,6 +767,6 @@ def continuous_news_worker():
 _init_db()
 
 if __name__ == "__main__":
-    logger.info("Bot v5 ishga tushmoqda, PORT=%s, ADMIN_ID=%s", PORT, ADMIN_ID)
+    logger.info("Bot v6 ishga tushmoqda, PORT=%s, ADMIN_ID=%s", PORT, ADMIN_ID)
     threading.Thread(target=continuous_news_worker, daemon=True).start()
     app.run(host="0.0.0.0", port=PORT)
