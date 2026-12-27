@@ -1,7 +1,7 @@
-python-telegram-bot>=20.7
-yfinance>=0.2.40
-pandas>=2.2.0
-APScheduler>=3.10.4
-pytz>=2024.1
-Flask>=3.0.0
+flask
+python-telegram-bot
+APScheduler
+pytz
+yfinance
 Pillow
+google-genai
