@@ -1,5 +1,6 @@
 import os
 import io
+import re
 import time
 import html
 import hashlib
@@ -40,8 +41,25 @@ SEC_USER_AGENT = os.getenv(
     "BbloombergUzBot/1.0 (contact@example.com)"
 ).strip()
 
+MAJOR_FUNDS = (
+    "blackrock",
+    "vanguard",
+    "berkshire hathaway",
+    "fmr llc",
+    "fidelity",
+    "capital group",
+    "state street",
+    "jpmorgan",
+    "morgan stanley",
+    "goldman sachs",
+    "citadel",
+    "bridgewater",
+    "pershing square",
+)
+
 LAST_NEWS_HASH = ""
 LAST_SEC_HASH = ""
+LAST_FUNDS_HASH = ""
 _JOB_LOCK = threading.Lock()
 
 genai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
@@ -98,11 +116,18 @@ def classify_topic(text):
 def generate_ai_note(text, context="news"):
     t = text.lower()
     if context == "insider":
-        if any(w in t for w in ["sell", "sale", "sold", "disposition"]):
+        if any(w in t for w in ["sell", "sale", "sold", "disposition", "s-"]):
             return "Salbiy signal: insayder ulushini kamaytirmoqda, qisqa muddatda sotuv bosimi bo'lishi mumkin."
-        if any(w in t for w in ["buy", "purchase", "bought", "acquisition"]):
+        if any(w in t for w in ["buy", "purchase", "bought", "acquisition", "p-"]):
             return "Ijobiy signal: insayder kompaniya kelajagiga ishonch bildirib, ulushini oshirmoqda."
-        return "Neytral signal: rejalashtirilgan bitim yoki opsion ijrosi bo'lishi mumkin."
+        return "Diqqat: yirik insayder harakati, tafsilotlarini tekshirish tavsiya etiladi."
+
+    if context == "funds":
+        if any(w in t for w in ["13d", "sc 13d"]):
+            return "Faol ulush (13D): fond kompaniya boshqaruvi yoki strategiyasiga ta'sir ko'rsatishi mumkin."
+        if any(w in t for w in ["13g", "sc 13g"]):
+            return "Passiv institutsional ulush: yirik fond pozitsiyasini qayd etdi."
+        return "Institutsional hisobot: choraklik portfel o'zgarishlari bozor likvidligiga ishora beradi."
 
     if any(w in t for w in ["nvidia", "nvda", "ai", "chip", "semiconductor"]):
         return "AI va yarimo'tkazgichlar sektorida kutilmalar kuchaymoqda, texnologik aksiyalarga ta'siri yuqori."
@@ -135,7 +160,6 @@ def generate_news_purpose(text):
 
 
 def generate_gemini_news_image(title, topic):
-    """Gemini API orqali yangilik mavzusiga mos realistik rasm yaratadi."""
     if not genai_client:
         return None
 
@@ -179,7 +203,7 @@ def _wrap_text(text, max_chars):
     return lines
 
 
-def create_insider_card(title, summary, ai_note):
+def create_card(header, title, summary, ai_note):
     width, height = 1080, 560
     img = Image.new("RGB", (width, height), color=(15, 23, 42))
     draw = ImageDraw.Draw(img)
@@ -189,14 +213,14 @@ def create_insider_card(title, summary, ai_note):
     draw.line([(48, height - 96), (width - 48, height - 96)], fill=(51, 65, 85), width=2)
 
     try:
-        font_title = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 32)
+        font_title = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 30)
         font_body = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 23)
         font_ai = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 21)
         font_foot = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 20)
     except Exception:
         font_title = font_body = font_ai = font_foot = ImageFont.load_default()
 
-    draw.text((48, 48), "SEC FORM 4: INSAYDER SAVDOSI", font=font_title, fill=(56, 189, 248))
+    draw.text((48, 48), header, font=font_title, fill=(56, 189, 248))
 
     y = 132
     for line in _wrap_text(title, 56)[:3]:
@@ -228,10 +252,21 @@ def create_insider_card(title, summary, ai_note):
     return buf
 
 
+def _is_meaningful_insider(title, summary):
+    t_low = title.lower()
+    # Bo'sh "(Reporting)" yoki faqat CIK bilan keladigan yozuvlarni kesish
+    if "(reporting)" in t_low and not any(k in t_low for k in ["buy", "sell", "purchase", "sale", "sold", "bought"]):
+        if not any(k in summary.lower() for k in ["purchase", "sale", "acquired", "disposed", "shares", "$"]):
+            return False
+    if re.search(r"\(\d{10}\)\s*\(reporting\)", t_low):
+        return False
+    return True
+
+
 def get_sec_insider_trades(limit=2):
     feed_url = (
         "https://www.sec.gov/cgi-bin/browse-edgar"
-        "?action=getcurrent&type=4&company=&dateb=&owner=only&start=0&count=10&output=atom"
+        "?action=getcurrent&type=4&company=&dateb=&owner=only&start=0&count=25&output=atom"
     )
     trades = []
     try:
@@ -248,12 +283,54 @@ def get_sec_insider_trades(limit=2):
             clean_sum = " ".join(
                 raw_sum.replace("<br/>", " ").replace("<b>", "").replace("</b>", "").split()
             )
-            trades.append({"title": title, "summary": clean_sum[:190]})
+            if not _is_meaningful_insider(title, clean_sum):
+                continue
+            trades.append({"title": title, "summary": clean_sum[:210]})
             if len(trades) >= limit:
                 break
     except Exception as exc:
-        logger.error("SEC feed xatosi: %s", exc)
+        logger.error("SEC Form 4 xatosi: %s", exc)
     return trades
+
+
+def get_sec_fund_filings(limit=3):
+    """SEC EDGAR'dan 13F-HR, SC 13D va SC 13G fond hisobotlarini oladi."""
+    forms = ["13F-HR", "SC 13D", "SC 13G"]
+    filings = []
+    ns = {"atom": "http://www.w3.org/2005/Atom"}
+
+    for form in forms:
+        if len(filings) >= limit:
+            break
+        feed_url = (
+            "https://www.sec.gov/cgi-bin/browse-edgar"
+            f"?action=getcurrent&type={urllib.parse.quote(form)}&company=&dateb=&owner=include&start=0&count=20&output=atom"
+        )
+        try:
+            xml_data = _fetch_xml(feed_url, headers={"User-Agent": SEC_USER_AGENT})
+            root = ET.fromstring(xml_data)
+            for entry in root.findall("atom:entry", ns):
+                title_elem = entry.find("atom:title", ns)
+                updated_elem = entry.find("atom:updated", ns)
+                if title_elem is None or not title_elem.text:
+                    continue
+                title = title_elem.text.strip()
+                t_low = title.lower()
+                is_major = any(f in t_low for f in MAJOR_FUNDS)
+                if form == "13F-HR" and not is_major:
+                    continue
+                updated = updated_elem.text[:10] if updated_elem is not None and updated_elem.text else ""
+                filings.append({
+                    "form": form,
+                    "title": title,
+                    "updated": updated,
+                    "major": is_major,
+                })
+                if len(filings) >= limit:
+                    break
+        except Exception as exc:
+            logger.error("SEC %s xatosi: %s", form, exc)
+    return filings
 
 
 def get_global_news(limit=6):
@@ -346,7 +423,6 @@ def job_news_and_movers(force=False):
         return
     try:
         if not BOT_TOKEN or not CHANNEL_ID:
-            logger.error("BOT_TOKEN yoki CHANNEL_ID sozlanmagan.")
             return
 
         news = get_global_news(limit=3)
@@ -393,8 +469,7 @@ def job_news_and_movers(force=False):
         if not force and msg_hash == LAST_NEWS_HASH:
             return
 
-        # Eng asosiy yangilikka mos rasmni Gemini orqali yaratib yuborish
-        lead = news[0] if news else {"title": "Global financial markets", "topic": "Bozor"}
+        lead = news[0] if news else {"title": "Global financial markets", "topic": "Bozor", "source": "Bloomberg"}
         img_buf = generate_gemini_news_image(lead["title"], lead["topic"])
         if img_buf:
             short_caption = (
@@ -409,7 +484,6 @@ def job_news_and_movers(force=False):
 
         asyncio.run(_send_text(message))
         LAST_NEWS_HASH = msg_hash
-        logger.info("Yangiliklar va rasm kanalga yuborildi.")
     except Exception as exc:
         logger.error("job_news_and_movers xatosi: %s", exc)
     finally:
@@ -426,6 +500,7 @@ def job_insider_trades(force=False):
 
         trades = get_sec_insider_trades(limit=1)
         if not trades:
+            logger.info("Filtrdan o'tgan mazmunli Form 4 topilmadi, post yuborilmadi.")
             return
 
         t = trades[0]
@@ -434,20 +509,70 @@ def job_insider_trades(force=False):
             return
 
         ai_note = generate_ai_note(t["title"] + " " + t["summary"], context="insider")
-        card = create_insider_card(t["title"], t["summary"], ai_note)
+        card = create_card("SEC FORM 4: INSAYDER SAVDOSI", t["title"], t["summary"], ai_note)
 
         caption = (
             f"<b>SEC Form 4 Insayder Operatsiyasi</b>\n"
-            f"• {html.escape(t['title'])}\n\n"
-            f"<b>AI izoh:</b> {html.escape(ai_note)}\n\n"
+            f"• {html.escape(t['title'])}\n"
+            f"<i>{html.escape(t['summary'][:160])}</i>\n\n"
+            f"<b>AI izoh:</b> {html.escape(ai_note)}\n"
+            f"<i>Manba: SEC EDGAR</i>\n"
             f"<b>{CHANNEL_FOOTER}</b>"
         )[:1020]
 
         asyncio.run(_send_photo(card, caption))
         LAST_SEC_HASH = raw_hash
-        logger.info("Insayder rasmli xabari kanalga yuborildi.")
     except Exception as exc:
         logger.error("job_insider_trades xatosi: %s", exc)
+    finally:
+        _JOB_LOCK.release()
+
+
+def job_fund_filings(force=False):
+    global LAST_FUNDS_HASH
+    if not _JOB_LOCK.acquire(blocking=False):
+        return
+    try:
+        if not BOT_TOKEN or not CHANNEL_ID:
+            return
+
+        filings = get_sec_fund_filings(limit=3)
+        if not filings:
+            return
+
+        now_str = datetime.datetime.now(TZ).strftime("%d.%m.%Y %H:%M")
+        lines = [
+            "<b>FONDLAR VA INSTITUTSIONAL HISOBOTLAR (13F / 13D / 13G)</b>",
+            f"<i>{now_str} (Toshkent)</i>",
+            ""
+        ]
+        for f in filings:
+            ai_note = generate_ai_note(f"{f['form']} {f['title']}", context="funds")
+            tag = "Yirik fond" if f["major"] else "Ulush hisoboti"
+            lines.append(f"• <b>[{html.escape(f['form'])}]</b> {html.escape(f['title'])} ({tag})")
+            if f["updated"]:
+                lines.append(f"  <i>Sana: {html.escape(f['updated'])}</i>")
+            lines.append(f"  <b>AI izoh:</b> {html.escape(ai_note)}")
+            lines.append("")
+
+        lines.append("<i>Manba: SEC EDGAR</i>")
+        lines.append(f"<b>{CHANNEL_FOOTER}</b>")
+        message = "\n".join(lines).strip()[:4090]
+
+        msg_hash = hashlib.md5(message.encode("utf-8")).hexdigest()
+        if not force and msg_hash == LAST_FUNDS_HASH:
+            return
+
+        lead = filings[0]
+        ai_lead = generate_ai_note(f"{lead['form']} {lead['title']}", context="funds")
+        card = create_card(f"SEC {lead['form']}: FOND HISOBOTI", lead["title"], lead["updated"], ai_lead)
+
+        asyncio.run(_send_photo(card, f"<b>{html.escape(lead['form'])}</b>\n<b>{CHANNEL_FOOTER}</b>"))
+        time.sleep(1)
+        asyncio.run(_send_text(message))
+        LAST_FUNDS_HASH = msg_hash
+    except Exception as exc:
+        logger.error("job_fund_filings xatosi: %s", exc)
     finally:
         _JOB_LOCK.release()
 
@@ -456,12 +581,15 @@ def _start_background_jobs():
     scheduler = BackgroundScheduler(timezone=TZ)
     scheduler.add_job(job_news_and_movers, "interval", hours=2, id="news_job", replace_existing=True)
     scheduler.add_job(job_insider_trades, "interval", minutes=30, id="sec_job", replace_existing=True)
+    scheduler.add_job(job_fund_filings, "interval", hours=6, id="funds_job", replace_existing=True)
     scheduler.start()
 
     time.sleep(3)
     job_news_and_movers(force=True)
     time.sleep(2)
     job_insider_trades(force=True)
+    time.sleep(2)
+    job_fund_filings(force=True)
 
 
 if __name__ == "__main__":
