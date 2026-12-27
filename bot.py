@@ -29,7 +29,11 @@ BOT_TOKEN = os.getenv('BOT_TOKEN')
 CHANNEL_ID = os.getenv('CHANNEL_ID')
 FINNHUB_API_KEY = os.getenv('FINNHUB_API_KEY')
 PIXABAY_API_KEY = os.getenv('PIXABAY_API_KEY', '')
+SEC_USER_AGENT = os.getenv('SEC_USER_AGENT', 'BloombergUzbBot/1.0 (admin@bbloomberg-uz.example)')
+AUTO_POST_ENABLED = os.getenv('AUTO_POST_ENABLED', 'false').lower() == 'true'
 TASHKENT_TZ = pytz.timezone('Asia/Tashkent')
+
+WATCH_TICKERS = ['AAPL', 'MSFT', 'NVDA', 'GOOGL', 'AMZN', 'TSLA', 'META', 'AMD', 'AVGO', 'INTC']
 
 def get_tashkent_time():
     now = datetime.now(TASHKENT_TZ)
@@ -53,344 +57,107 @@ def sanitize_url(url):
         return html.escape(url, quote=True)
     return ""
 
-def get_crypto_news_rss():
-    url = "https://cointelegraph.com/rss"
+def get_sec_form4_filings(limit=10):
+    """SEC EDGAR Form 4 (insider transactions) oxirgi arizalarini oladi."""
+    url = "https://efts.sec.gov/LATEST/search-index"
+    feed_url = "https://www.sec.gov/cgi-bin/browse-edgar?action=getcurrent&type=4&company=&dateb=&owner=only&count=40&output=atom"
+    headers = {"User-Agent": SEC_USER_AGENT, "Accept-Encoding": "gzip, deflate"}
     try:
-        r = requests.get(url, timeout=12)
-        root = ET.fromstring(r.text)
-        items = []
-        for item in root.findall('.//item'):
-            title = clean_html(item.find('title').text) if item.find('title') is not None else ""
-            desc = clean_html(item.find('description').text) if item.find('description') is not None else ""
-            link = item.find('link').text.strip() if (item.find('link') is not None and item.find('link').text) else ""
-            items.append({
-                'title': title, 'description': desc, 'link': link,
-                'source': 'CoinTelegraph', 'category': 'crypto'
-            })
-        return items
-    except Exception as e:
-        logging.error(f"Crypto RSS error: {e}")
-        return []
-
-def get_finnhub_news():
-    if not FINNHUB_API_KEY:
-        return []
-    url = f"https://finnhub.io/api/v1/news?category=general&token={FINNHUB_API_KEY}"
-    try:
-        r = requests.get(url, timeout=12)
-        data = r.json()
-        if not isinstance(data, list):
+        r = requests.get(feed_url, headers=headers, timeout=15)
+        if r.status_code != 200:
+            logging.warning(f"SEC EDGAR status: {r.status_code}")
             return []
-        articles = []
-        for item in data:
-            if not isinstance(item, dict):
-                continue
-            summary = clean_html(item.get('summary', '')) or clean_html(item.get('headline', ''))
-            articles.append({
-                'title': clean_html(item.get('headline', '')),
-                'link': (item.get('url') or '').strip(),
-                'description': summary,
-                'source': item.get('source', 'Finnhub'),
-                'category': 'stocks'
-            })
-        return articles
+        ns = {'atom': 'http://www.w3.org/2005/Atom'}
+        root = ET.fromstring(r.text)
+        filings = []
+        for entry in root.findall('atom:entry', ns)[:limit]:
+            title_el = entry.find('atom:title', ns)
+            link_el = entry.find('atom:link', ns)
+            summary_el = entry.find('atom:summary', ns)
+            updated_el = entry.find('atom:updated', ns)
+
+            title = clean_html(title_el.text if title_el is not None else "")
+            link = link_el.attrib.get('href', '').strip() if link_el is not None else ""
+            summary = clean_html(summary_el.text if summary_el is not None else "")
+            updated = clean_html(updated_el.text if updated_el is not None else "")
+
+            # Xarid yoki sotuv ehtimolini matndan aniqlash
+            lower_blob = f"{title} {summary}".lower()
+            if "p - purchase" in lower_blob or "buy" in lower_blob or "acquisition" in lower_blob:
+                action = "Xarid (Buy / A)"
+            elif "s - sale" in lower_blob or "sell" in lower_blob or "disposition" in lower_blob:
+                action = "Sotuv (Sell / D)"
+            else:
+                action = "Form 4 Arizasi"
+
+            if link:
+                filings.append({
+                    'title': title,
+                    'link': link,
+                    'summary': summary,
+                    'updated': updated,
+                    'action': action,
+                })
+        return filings
     except Exception as e:
-        logging.error(f"Finnhub error: {e}")
+        logging.error(f"SEC EDGAR error: {e}")
         return []
 
-def filter_financial_news(articles):
-    excluded_keywords = [
-        'war', 'conflict', 'drills', 'military', 'missile', 'condemns',
-        'crime', 'accident', 'murder', 'death', 'rape', 'scandal', 'election'
-    ]
-    target_keywords = [
-        'stock', 'market', 'crypto', 'bitcoin', 'ethereum', 'fed', 'interest',
-        'inflation', 'economy', 'revenue', 'profit', 'tech', 'apple', 'nvidia',
-        'google', 'microsoft', 'tesla', 'meta', 'amazon', 'roblox', 'earnings', 'ai'
-    ]
-    filtered = []
-    seen_titles = set()
-    for art in articles:
-        text = (art['title'] + " " + art['description']).lower()
-        if any(kw in text for kw in excluded_keywords):
-            continue
-        if not any(kw in text for kw in target_keywords):
-            continue
-        title_clean = art['title'].strip()
-        if not title_clean or title_clean in seen_titles:
-            continue
-        seen_titles.add(title_clean)
-        filtered.append(art)
-    return filtered
-
-def call_llm(prompt, retries=2):
-    url = "https://text.pollinations.ai/"
-    for attempt in range(retries + 1):
+def analyze_volume_anomalies(tickers=WATCH_TICKERS):
+    """Joriy savdo hajmini o'rtacha hajm (20 kunlik) bilan solishtiradi."""
+    results = []
+    for ticker in tickers:
         try:
-            payload = {
-                'messages': [{'role': 'user', 'content': prompt}],
-                'model': 'openai',
-                'seed': int(time.time() * 1000) % 100000
-            }
-            r = requests.post(url, json=payload, timeout=35)
-            if r.status_code == 200 and r.text.strip():
-                txt = clean_html(r.text.strip())
-                if "pollinations" not in txt.lower() and len(txt) > 5:
-                    return txt
+            hist = yf.Ticker(ticker).history(period="1mo")
+            if hist is None or len(hist) < 6:
+                continue
+            volumes = hist['Volume'].dropna()
+            closes = hist['Close'].dropna()
+            if len(volumes) < 6 or len(closes) < 2:
+                continue
+
+            today_vol = float(volumes.iloc[-1])
+            avg_vol = float(volumes.iloc[:-1].tail(20).mean())
+            if avg_vol <= 0:
+                continue
+
+            rvol = today_vol / avg_vol
+            price_chg = ((float(closes.iloc[-1]) - float(closes.iloc[-2])) / float(closes.iloc[-2])) * 100
+
+            if rvol >= 1.5:
+                status = "Keskin oshgan"
+                meaning = "Katta ishtirok / institusional kirish yoki yangilikka tezkor reaksiya"
+            elif rvol <= 0.65:
+                status = "Ancha past"
+                meaning = "Ehtiyotkorlik / likvidlik kamligi, harakat ishonchsiz bo'lishi mumkin"
+            else:
+                status = "Me'yorda"
+                meaning = "Odatiy bozor faolligi"
+
+            results.append({
+                'ticker': ticker,
+                'rvol': rvol,
+                'price_chg': price_chg,
+                'status': status,
+                'meaning': meaning,
+            })
         except Exception as e:
-            logging.warning(f"LLM attempt {attempt+1} failed: {e}")
-        time.sleep(2)
-    return ""
+            logging.warning(f"Volume check error for {ticker}: {e}")
 
-def translate_my_memory(text, source="en", target="uz"):
-    try:
-        r = requests.get(
-            "https://api.mymemory.translated.net/get",
-            params={"q": text[:500], "langpair": f"{source}|{target}"},
-            timeout=12,
+    results.sort(key=lambda x: abs(x['rvol'] - 1.0), reverse=True)
+    return results
+
+def format_volume_report(anom_list):
+    if not anom_list:
+        return "Hajm ma'lumotlari vaqtincha mavjud emas."
+    lines = []
+    for item in anom_list[:6]:
+        lines.append(
+            f"• <b>{escape_html(item['ticker'])}</b>: RVOL <b>{item['rvol']:.2f}x</b> "
+            f"({item['price_chg']:+.2f}%) — <i>{escape_html(item['status'])}</i>\n"
+            f"  └ {escape_html(item['meaning'])}"
         )
-        data = r.json()
-        translated = clean_html(data.get("responseData", {}).get("translatedText", ""))
-        if translated and "MYMEMORY WARNING" not in translated.upper():
-            return translated
-    except Exception as e:
-        logging.warning(f"MyMemory error: {e}")
-    return ""
-
-def summarize_english_news(title, desc):
-    raw = f"{title}. {desc}".strip()
-    prompt = (
-        "Summarize this financial news in 1-2 crisp, professional English sentences. "
-        "No intro text, no markdown.\n\n" + raw[:1000]
-    )
-    res = call_llm(prompt)
-    return res if res else raw[:260]
-
-def translate_summary_to_uzbek(eng_text):
-    prompt = (
-        "Translate this financial news summary into natural, accurate Uzbek (Latin script) "
-        "for a Telegram finance channel. Return ONLY the Uzbek translation.\n\n" + eng_text[:1000]
-    )
-    res = call_llm(prompt)
-    if res and res.strip().lower() != eng_text.strip().lower():
-        return res
-    return translate_my_memory(eng_text, "en", "uz")
-
-def generate_market_impact_analysis(title, desc):
-    raw = f"{title}. {desc}".strip()
-    prompt = (
-        "You are a senior equity & crypto market analyst. Analyze this news strictly in UZBEK (Latin script).\n"
-        "Use this exact structure (concise, no fluff):\n"
-        "Kayfiyat: Ijobiy / Salbiy / Neytral\n"
-        "Asosiy ta'sir: [qaysi aktiv/kompaniyaga va nima uchun]\n"
-        "Foyda ko'rishi mumkin: [tickerlar va sabab]\n"
-        "Bosim ostida qolishi mumkin: [tickerlar va sabab]\n"
-        "Xulosa: [1 gap]\n\n"
-        "News:\n" + raw[:1100]
-    )
-    res = call_llm(prompt)
-    bad_markers = ["mavjud emas", "tahlil qilinmoqda", "not available", "cannot analyze"]
-    if not res or any(m in res.lower() for m in bad_markers):
-        return ""
-    return res
-
-def _bytes_to_jpeg(raw_bytes):
-    img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
-    img = img.resize((1280, 720), Image.Resampling.LANCZOS)
-    out = io.BytesIO()
-    img.save(out, format="JPEG", quality=92)
-    return out.getvalue()
-
-def add_timestamp_to_image(raw_bytes, timestamp_str):
-    img = Image.open(io.BytesIO(raw_bytes)).convert("RGBA")
-    img = img.resize((1280, 720), Image.Resampling.LANCZOS)
-
-    overlay = Image.new("RGBA", img.size, (0, 0, 0, 0))
-    draw = ImageDraw.Draw(overlay)
-
-    font = None
-    for font_path in [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "DejaVuSans-Bold.ttf",
-        "arialbd.ttf",
-    ]:
-        try:
-            font = ImageFont.truetype(font_path, 26)
-            break
-        except Exception:
-            continue
-    if font is None:
-        font = ImageFont.load_default()
-
-    text = f" {timestamp_str} "
-    bbox = draw.textbbox((0, 0), text, font=font)
-    text_w = bbox[2] - bbox[0]
-    text_h = bbox[3] - bbox[1]
-
-    margin = 24
-    pad_x, pad_y = 14, 10
-    x1 = img.width - margin - text_w - pad_x * 2
-    y1 = margin
-    x2 = img.width - margin
-    y2 = margin + text_h + pad_y * 2
-
-    draw.rounded_rectangle(
-        [x1, y1, x2, y2],
-        radius=12,
-        fill=(15, 23, 42, 215),
-        outline=(56, 189, 248, 255),
-        width=2
-    )
-    draw.text((x1 + pad_x, y1 + pad_y - bbox[1]), text, font=font, fill=(255, 255, 255, 255))
-
-    combined = Image.alpha_composite(img, overlay).convert("RGB")
-    out = io.BytesIO()
-    combined.save(out, format="JPEG", quality=92)
-    return out.getvalue()
-
-def fetch_pixabay_photo_bytes(query_str):
-    if not PIXABAY_API_KEY:
-        return None
-    try:
-        r = requests.get(
-            "https://pixabay.com/api/",
-            params={
-                'key': PIXABAY_API_KEY,
-                'q': query_str,
-                'image_type': 'photo',
-                'orientation': 'horizontal',
-                'safesearch': 'true',
-                'per_page': 10,
-            },
-            timeout=12,
-        )
-        hits = r.json().get('hits', [])
-        if not hits:
-            return None
-        img_url = np.random.choice(hits).get('largeImageURL')
-        if not img_url:
-            return None
-        img_resp = requests.get(img_url, timeout=15)
-        if img_resp.status_code == 200:
-            return _bytes_to_jpeg(img_resp.content)
-    except Exception as e:
-        logging.warning(f"Pixabay image error: {e}")
-    return None
-
-def fetch_wikimedia_photo_bytes(query_str):
-    try:
-        r = requests.get(
-            "https://commons.wikimedia.org/w/api.php",
-            params={
-                "action": "query",
-                "generator": "search",
-                "gsrsearch": f"filetype:bitmap {query_str}",
-                "gsrnamespace": "6",
-                "gsrlimit": "8",
-                "prop": "imageinfo",
-                "iiprop": "url",
-                "format": "json",
-            },
-            headers={"User-Agent": "BloombergUzbBot/1.0 (contact@example.com)"},
-            timeout=12,
-        )
-        pages = r.json().get("query", {}).get("pages", {})
-        urls = []
-        for p in pages.values():
-            info = p.get("imageinfo", [])
-            if info and info[0].get("url"):
-                u = info[0]["url"]
-                if u.lower().endswith((".jpg", ".jpeg", ".png")):
-                    urls.append(u)
-        if not urls:
-            return None
-        img_resp = requests.get(
-            np.random.choice(urls),
-            headers={"User-Agent": "BloombergUzbBot/1.0 (contact@example.com)"},
-            timeout=15,
-        )
-        if img_resp.status_code == 200:
-            return _bytes_to_jpeg(img_resp.content)
-    except Exception as e:
-        logging.warning(f"Wikimedia image error: {e}")
-    return None
-
-def fetch_openverse_photo_bytes(query_str):
-    try:
-        r = requests.get(
-            "https://api.openverse.org/v1/images/",
-            params={
-                'q': query_str,
-                'aspect_ratio': 'wide',
-                'page_size': 10,
-            },
-            headers={'User-Agent': 'TelegramFinanceBot/1.0'},
-            timeout=12,
-        )
-        results = r.json().get('results', [])
-        if not results:
-            return None
-        candidates = [item.get('url') for item in results if item.get('url')]
-        if not candidates:
-            return None
-        img_url = np.random.choice(candidates)
-        img_resp = requests.get(img_url, headers={'User-Agent': 'TelegramFinanceBot/1.0'}, timeout=15)
-        if img_resp.status_code == 200:
-            return _bytes_to_jpeg(img_resp.content)
-    except Exception as e:
-        logging.warning(f"Openverse image error: {e}")
-    return None
-
-def generate_clean_news_card(title, source, category, timestamp_str):
-    fig, ax = plt.subplots(figsize=(12.8, 7.2), facecolor='#0B1120')
-    ax.set_facecolor('#0B1120')
-    ax.axis('off')
-
-    accent = '#F59E0B' if category == 'crypto' else '#38BDF8'
-    badge = 'CRYPTO WIRE' if category == 'crypto' else 'MARKET WIRE'
-
-    rect = plt.Rectangle((0.04, 0.08), 0.92, 0.84, transform=ax.transAxes,
-                         facecolor='#111827', edgecolor='#1F2937', linewidth=2)
-    ax.add_patch(rect)
-    ax.plot([0.04, 0.96], [0.92, 0.92], color=accent, linewidth=6, transform=ax.transAxes)
-
-    ax.text(0.08, 0.82, badge, transform=ax.transAxes, color=accent,
-            fontsize=15, fontweight='bold', family='DejaVu Sans')
-    ax.text(0.92, 0.82, timestamp_str, transform=ax.transAxes, color='#9CA3AF',
-            fontsize=13, ha='right', family='DejaVu Sans')
-
-    wrapped_title = "\n".join(textwrap.wrap(title, width=48)[:4])
-    ax.text(0.08, 0.50, wrapped_title, transform=ax.transAxes, color='#F9FAFB',
-            fontsize=28, fontweight='bold', va='center', family='DejaVu Sans')
-
-    ax.text(0.08, 0.16, f"Source: {source}", transform=ax.transAxes, color='#CBD5E1',
-            fontsize=15, family='DejaVu Sans')
-
-    buf = io.BytesIO()
-    plt.savefig(buf, format='png', dpi=220, bbox_inches='tight',
-                facecolor=fig.get_facecolor(), edgecolor='none')
-    buf.seek(0)
-    plt.close(fig)
-    return buf.getvalue()
-
-def fetch_photo_bytes(query_str, title, source, category, timestamp_str):
-    photo = fetch_pixabay_photo_bytes(query_str)
-    if photo:
-        logging.info("Photo source: Pixabay")
-        return add_timestamp_to_image(photo, timestamp_str)
-
-    photo = fetch_wikimedia_photo_bytes(query_str)
-    if photo:
-        logging.info("Photo source: Wikimedia")
-        return add_timestamp_to_image(photo, timestamp_str)
-
-    photo = fetch_openverse_photo_bytes(query_str)
-    if photo:
-        logging.info("Photo source: Openverse")
-        return add_timestamp_to_image(photo, timestamp_str)
-
-    logging.info("Photo source: matplotlib clean card fallback")
-    return generate_clean_news_card(title, source, category, timestamp_str)
+    return "\n".join(lines)
 
 def generate_market_overview_image(stats):
     ticker_list = list(stats.keys())
@@ -432,103 +199,58 @@ def generate_market_overview_image(stats):
     return buf.getvalue()
 
 async def continuous_news_worker():
+    if not AUTO_POST_ENABLED:
+        logging.info("AUTO_POST_ENABLED=false — kanalga avtomatik xabar yuborish o'chirilgan.")
+        return
+
     if not BOT_TOKEN or not CHANNEL_ID:
         logging.error("BOT_TOKEN or CHANNEL_ID missing!")
         return
 
     app = ApplicationBuilder().token(BOT_TOKEN).build()
-    processed_links = set()
-    last_dashboard_update = 0
-    dashboard_interval = 4 * 3600
+    seen_filings = set()
+    last_report_ts = 0
+    report_interval = 3600  # Har 1 soatda SEC + Hajm anomaliyasi hisoboti
 
     async with app:
         while True:
             try:
                 now_ts = time.time()
-                if now_ts - last_dashboard_update > dashboard_interval:
-                    tickers = ['AAPL', 'MSFT', 'NVDA', 'GOOGL', 'AMZN', 'TSLA', 'META']
-                    stats = {}
-                    for ticker in tickers:
-                        try:
-                            hist = yf.Ticker(ticker).history(period="5d")
-                            if len(hist) >= 2:
-                                curr = float(hist['Close'].iloc[-1])
-                                prev = float(hist['Close'].iloc[-2])
-                                stats[ticker] = {'price': curr, 'change': ((curr - prev) / prev) * 100}
-                        except Exception as e:
-                            logging.error(f"Ticker {ticker} error: {e}")
+                if now_ts - last_report_ts >= report_interval:
+                    filings = get_sec_form4_filings(limit=5)
+                    new_filings = [f for f in filings if f['link'] not in seen_filings]
 
-                    img_bytes = generate_market_overview_image(stats)
-                    if img_bytes:
-                        await app.bot.send_photo(
-                            chat_id=CHANNEL_ID,
-                            photo=img_bytes,
-                            caption="<b>Daily Market Dashboard</b>\n\nKanal @bbloomberg_uz",
-                            parse_mode='HTML'
-                        )
-                        last_dashboard_update = now_ts
+                    vol_anom = analyze_volume_anomalies(WATCH_TICKERS)
+                    vol_text = format_volume_report(vol_anom)
 
-                all_items = get_crypto_news_rss() + get_finnhub_news()
-                filtered = filter_financial_news(all_items)
-
-                for art in filtered:
-                    link = art.get('link')
-                    if not link or link in processed_links:
-                        continue
-                    if len(processed_links) > 500:
-                        processed_links.clear()
-
-                    ts_str = get_tashkent_time()
-                    eng_summary = summarize_english_news(art['title'], art['description'])
-                    uz_summary = translate_summary_to_uzbek(eng_summary)
-                    ai_analysis = generate_market_impact_analysis(art['title'], art['description'])
-
-                    query = "bitcoin trading chart" if art['category'] == 'crypto' else "wall street stock market"
-                    photo_bytes = fetch_photo_bytes(query, art['title'], art['source'], art['category'], ts_str)
-
-                    eng_part = f"<b>EN:</b> {escape_html(eng_summary)}"
-                    uz_source = uz_summary if uz_summary else eng_summary
-                    uz_part = f"<b>UZ:</b> {escape_html(uz_source)}"
-                    ai_part = f"<b>AI Tahlil:</b>\n{escape_html(ai_analysis)}" if ai_analysis else ""
-
-                    safe_source = escape_html(art['source'])
-                    safe_link = sanitize_url(link)
-                    if safe_link:
-                        source_part = f'Manba: <a href="{safe_link}">{safe_source}</a>'
-                    else:
-                        source_part = f"Manba: {safe_source}"
-
-                    channel_footer = "\n\nKanal @bbloomberg_uz"
-
-                    parts = [eng_part, uz_part]
-                    if ai_part:
-                        parts.append(ai_part)
-                    parts.append(source_part)
-                    caption = "\n\n".join(parts) + channel_footer
-
-                    try:
-                        if len(caption) <= 1024:
-                            await app.bot.send_photo(
-                                chat_id=CHANNEL_ID, photo=photo_bytes,
-                                caption=caption, parse_mode='HTML'
-                            )
+                    sec_lines = []
+                    for f in new_filings[:5]:
+                        seen_filings.add(f['link'])
+                        safe_link = sanitize_url(f['link'])
+                        title_esc = escape_html(f['title'])
+                        action_esc = escape_html(f['action'])
+                        if safe_link:
+                            sec_lines.append(f"• <b>{action_esc}</b>: <a href=\"{safe_link}\">{title_esc}</a>")
                         else:
-                            await app.bot.send_photo(
-                                chat_id=CHANNEL_ID, photo=photo_bytes,
-                                caption=source_part + channel_footer,
-                                parse_mode='HTML'
-                            )
-                            await app.bot.send_message(
-                                chat_id=CHANNEL_ID, text=caption[:4096],
-                                parse_mode='HTML', disable_web_page_preview=True
-                            )
-                        processed_links.add(link)
-                        await asyncio.sleep(8)
-                    except Exception as e:
-                        logging.error(f"Telegram send error: {e}")
+                            sec_lines.append(f"• <b>{action_esc}</b>: {title_esc}")
 
+                    sec_block = "\n".join(sec_lines) if sec_lines else "Yangi Form 4 arizasi topilmadi."
+
+                    msg = (
+                        f"🕒 <b>{escape_html(get_tashkent_time())}</b>\n\n"
+                        f"📊 <b>Hajm anomaliyasi (RVOL):</b>\n{vol_text}\n\n"
+                        f"🏛 <b>SEC EDGAR Insayderlar (Form 4):</b>\n{sec_block}\n\n"
+                        f"Kanal @bbloomberg_uz"
+                    )
+                    await app.bot.send_message(
+                        chat_id=CHANNEL_ID,
+                        text=msg[:4096],
+                        parse_mode='HTML',
+                        disable_web_page_preview=True
+                    )
+                    last_report_ts = now_ts
             except Exception as e:
-                logging.error(f"Loop error: {e}")
+                logging.error(f"Worker error: {e}")
 
             await asyncio.sleep(60)
 
@@ -539,7 +261,8 @@ app_flask = Flask(__name__)
 
 @app_flask.route('/')
 def home():
-    return "Continuous Financial Bot is running actively!"
+    status = "ACTIVE (posting)" if AUTO_POST_ENABLED else "STANDBY (posting paused)"
+    return f"SEC & Volume Bot status: {status}"
 
 if __name__ == '__main__':
     threading.Thread(target=run_async_worker, daemon=True).start()
