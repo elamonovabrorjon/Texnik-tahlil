@@ -13,6 +13,7 @@ import xml.etree.ElementTree as ET
 from flask import Flask, request
 from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.constants import ParseMode
+from google import genai
 
 logging.basicConfig(
     level=logging.INFO,
@@ -26,6 +27,8 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 CHANNEL_ID = os.getenv("CHANNEL_ID", "").strip()
 ADMIN_ID_STR = os.getenv("ADMIN_ID", "").strip()
 ADMIN_ID = int(ADMIN_ID_STR) if ADMIN_ID_STR.isdigit() else 0
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_TEXT_MODEL = os.getenv("GEMINI_TEXT_MODEL", "gemini-2.5-flash-lite").strip()
 PORT = int(os.getenv("PORT", "10000"))
 CHANNEL_FOOTER = "Kanal: @bbloomberg_uz"
 DB_PATH = os.getenv("SEEN_DB_PATH", "/tmp/seen_news.db")
@@ -33,6 +36,8 @@ DB_PATH = os.getenv("SEEN_DB_PATH", "/tmp/seen_news.db")
 USER_STATE = {}
 STATE_LOCK = threading.Lock()
 DB_LOCK = threading.Lock()
+
+genai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
 SKIP_PHRASES = [
     "my daughter", "my son", "forever home", "moneyist", "earns $",
@@ -297,6 +302,51 @@ def classify_topic(text):
     return "Bozor"
 
 
+def explain_news_with_gemini(title, desc, topic):
+    fallback = {
+        "title_uz": title,
+        "summary": desc[:260] if desc else "Tafsilotlar manbada keltirilgan.",
+        "ai_note": "Bozor ishtirokchilari ushbu xabarning narxlar va risklarga ta'sirini baholamoqda.",
+    }
+    if not genai_client:
+        return fallback
+
+    prompt = (
+        "Quyidagi moliyaviy yangilikni o'zbek tilida (lotin) tabiiy va aniq qilib tarjima qil "
+        "hamda investorlar uchun 1 gaplik izoh yoz.\n"
+        f"Sarlavha: {title}\n"
+        f"Matn: {desc}\n"
+        f"Kategoriya: {topic}\n\n"
+        "FAQAT 3 qator qaytar:\n"
+        "SARLAVHA: ...\n"
+        "MAZMUH: ...\n"
+        "IZOH: ..."
+    )
+    try:
+        resp = genai_client.models.generate_content(
+            model=GEMINI_TEXT_MODEL,
+            contents=prompt,
+        )
+        raw = (resp.text or "").strip()
+        out = {"title_uz": "", "summary": "", "ai_note": ""}
+        for line in raw.splitlines():
+            up = line.upper().strip()
+            if up.startswith(("SARLAVHA:", "TITLE:")):
+                out["title_uz"] = line.split(":", 1)[1].strip()
+            elif up.startswith(("MAZMUH:", "MAZMUNI:", "QISQACHA:")):
+                out["summary"] = line.split(":", 1)[1].strip()
+            elif up.startswith(("IZOH:", "TAHLIL:", "AI IZOH:")):
+                out["ai_note"] = line.split(":", 1)[1].strip()
+
+        if out["summary"]:
+            out["title_uz"] = out["title_uz"] or fallback["title_uz"]
+            out["ai_note"] = out["ai_note"] or fallback["ai_note"]
+            return out
+    except Exception as exc:
+        logger.error("Gemini matn xatosi (%s): %s", GEMINI_TEXT_MODEL, exc)
+    return fallback
+
+
 def fetch_and_post_single_news():
     rss_urls = [
         "https://feeds.finance.yahoo.com/rss/2.0/headline?s=^GSPC,^IXIC,BTC-USD&region=US&lang=en-US",
@@ -346,11 +396,12 @@ def fetch_and_post_single_news():
         return
 
     item = found_item
-    header = " ".join(item["title"].split()[:8])
+    analysis = explain_news_with_gemini(item["title"], item["desc"], item["topic"])
 
     lines = [
-        f"<b>• {html.escape(header)}</b>\n",
-        f"<b>[{html.escape(item['topic'])}] Qisqacha:</b> {html.escape(item['desc'][:300])}...",
+        f"<b>• {html.escape(analysis['title_uz'])}</b>\n",
+        f"<b>[{html.escape(item['topic'])}] Qisqacha:</b> {html.escape(analysis['summary'])}",
+        f"<b>Izoh:</b> {html.escape(analysis['ai_note'])}",
         f"\n<i>Manba: {html.escape(item['source'])}</i>\n",
         f"<b>{CHANNEL_FOOTER}</b>",
     ]
