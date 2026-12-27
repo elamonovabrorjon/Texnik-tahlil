@@ -8,6 +8,7 @@ import logging
 import threading
 import datetime
 import asyncio
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 import pytz
@@ -31,6 +32,7 @@ app = Flask(__name__)
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 CHANNEL_ID = os.getenv("CHANNEL_ID", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_TEXT_MODEL = os.getenv("GEMINI_TEXT_MODEL", "gemini-2.5-flash").strip()
 GEMINI_IMAGE_MODEL = os.getenv("GEMINI_IMAGE_MODEL", "imagen-3.0-generate-002").strip()
 PORT = int(os.getenv("PORT", "10000"))
 CHANNEL_FOOTER = "Kanal: @bbloomberg_uz"
@@ -68,6 +70,14 @@ genai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 @app.route("/")
 def health_check():
     return "Bot is running", 200
+
+
+def _clean_html(raw_text):
+    if not raw_text:
+        return ""
+    text = html.unescape(raw_text)
+    text = re.sub(r"<[^>]+>", " ", text)
+    return " ".join(text.split())
 
 
 def _fetch_xml(url, headers=None, timeout=15):
@@ -157,6 +167,60 @@ def generate_news_purpose(text):
     if any(w in t for w in ["war", "oil", "geopolit", "sanction", "middle east"]):
         return "Geosiyosiy risklarning neft, oltin va global savdoga ta'sirini ko'rsatish."
     return "Global bozordagi muhim voqea va investorlar e'tibor qaratishi kerak bo'lgan nuqtani ko'rsatish."
+
+
+def explain_news_with_gemini(title, desc, topic):
+    """Yangilikning to'liq mazmuni, maqsadi va bozor tahlilini o'zbek tilida qaytaradi."""
+    fallback_summary = desc[:260] if desc else "Tafsilotlar manbada keltirilgan."
+    if not genai_client:
+        return {
+            "summary": fallback_summary,
+            "purpose": generate_news_purpose(title),
+            "ai_note": generate_ai_note(title, context="news"),
+        }
+
+    prompt = (
+        "Quyidagi moliyaviy yangilikni o'zbek tilida (lotin yozuvida) oddiy, aniq va tushunarli qilib tushuntirib ber.\n"
+        f"Sarlavha: {title}\n"
+        f"Qisqa matn: {desc}\n"
+        f"Kategoriya: {topic}\n\n"
+        "Javobni FAQAT quyidagi 3 qator formatda qaytar (boshqa hech qanday gap, belgi yoki inglizcha jumla qo'shma):\n"
+        "MAZMUH: [Yangilik aynan nima haqida? Kim nima qildi, qanday raqam/fakt bor? 2-3 gap]\n"
+        "MAQSAD: [Bu xabar investor uchun nima uchun muhim? 1 gap]\n"
+        "TAHLIL: [Bozor, aksiya, ETF, neft, oltin yoki kriptoga qanday ta'sir qilishi mumkin? 1-2 gap]"
+    )
+
+    try:
+        resp = genai_client.models.generate_content(
+            model=GEMINI_TEXT_MODEL,
+            contents=prompt,
+        )
+        raw = (resp.text or "").strip()
+        summary, purpose, ai_note = "", "", ""
+        for line in raw.splitlines():
+            clean = line.strip()
+            upper = clean.upper()
+            if upper.startswith("MAZMUH:") or upper.startswith("MAZMUNI:"):
+                summary = clean.split(":", 1)[1].strip()
+            elif upper.startswith("MAQSAD:") or upper.startswith("MAQSADI:"):
+                purpose = clean.split(":", 1)[1].strip()
+            elif upper.startswith("TAHLIL:") or upper.startswith("AI IZOH:"):
+                ai_note = clean.split(":", 1)[1].strip()
+
+        if summary:
+            return {
+                "summary": summary,
+                "purpose": purpose or generate_news_purpose(title),
+                "ai_note": ai_note or generate_ai_note(title, context="news"),
+            }
+    except Exception as exc:
+        logger.error("Gemini matn tahlili xatosi: %s", exc)
+
+    return {
+        "summary": fallback_summary,
+        "purpose": generate_news_purpose(title),
+        "ai_note": generate_ai_note(title, context="news"),
+    }
 
 
 def generate_gemini_news_image(title, topic):
@@ -254,7 +318,6 @@ def create_card(header, title, summary, ai_note):
 
 def _is_meaningful_insider(title, summary):
     t_low = title.lower()
-    # Bo'sh "(Reporting)" yoki faqat CIK bilan keladigan yozuvlarni kesish
     if "(reporting)" in t_low and not any(k in t_low for k in ["buy", "sell", "purchase", "sale", "sold", "bought"]):
         if not any(k in summary.lower() for k in ["purchase", "sale", "acquired", "disposed", "shares", "$"]):
             return False
@@ -341,6 +404,11 @@ def get_global_news(limit=6):
         "https://cointelegraph.com/rss",
         "https://feeds.content.dowjones.io/public/rss/mw_marketpulse",
     ]
+    skip_words = [
+        "my daughter", "my son", "forever home", "moneyist",
+        "i'm no warren buffett", "i’m no warren buffett",
+        "live rent-free", "retirement", "dear "
+    ]
     news = []
     for url in rss_urls:
         if len(news) >= limit:
@@ -350,11 +418,22 @@ def get_global_news(limit=6):
             root = ET.fromstring(xml_data)
             for item in root.findall(".//channel/item"):
                 title_elem = item.find("title")
-                if title_elem is not None and title_elem.text:
-                    title = title_elem.text.strip()
-                    source_name = extract_source_name(url)
-                    if not any(n["title"] == title for n in news):
-                        news.append({"title": title, "topic": classify_topic(title), "source": source_name})
+                desc_elem = item.find("description")
+                if title_elem is None or not title_elem.text:
+                    continue
+                title = title_elem.text.strip()
+                desc = _clean_html(desc_elem.text) if desc_elem is not None else ""
+                t_low = title.lower()
+                if any(w in t_low for w in skip_words):
+                    continue
+                source_name = extract_source_name(url)
+                if not any(n["title"] == title for n in news):
+                    news.append({
+                        "title": title,
+                        "desc": desc[:600],
+                        "topic": classify_topic(title + " " + desc),
+                        "source": source_name,
+                    })
                 if len(news) >= limit:
                     break
         except Exception as exc:
@@ -444,21 +523,22 @@ def job_news_and_movers(force=False):
                 lines.append(f"{icon} <b>{m['ticker']}</b>: ${m['price']} ({m['change']:+}%)")
             lines.append("")
 
+        analyzed_news = []
         if news:
             lines.append("<b>Asosiy yangiliklar:</b>")
             for n in news:
                 title_words = n["title"].split()
-                eng_header = " ".join(title_words[:12]) + ("..." if len(title_words) > 12 else "")
-                safe_title = html.escape(n["title"])
+                eng_header = " ".join(title_words[:10]) + ("..." if len(title_words) > 10 else "")
+                analysis = explain_news_with_gemini(n["title"], n.get("desc", ""), n["topic"])
+                analyzed_news.append((n, analysis))
+
                 safe_topic = html.escape(n["topic"])
                 safe_source = html.escape(n["source"])
-                purpose = generate_news_purpose(n["title"])
-                ai_note = generate_ai_note(n["title"], context="news")
 
                 lines.append(f"• <i>{html.escape(eng_header)}</i>")
-                lines.append(f"  [{safe_topic}] {safe_title}")
-                lines.append(f"  <b>Maqsadi:</b> {html.escape(purpose)}")
-                lines.append(f"  <b>AI izoh:</b> {html.escape(ai_note)}")
+                lines.append(f"  <b>[{safe_topic}] Mazmuni:</b> {html.escape(analysis['summary'])}")
+                lines.append(f"  <b>Maqsadi:</b> {html.escape(analysis['purpose'])}")
+                lines.append(f"  <b>AI izoh:</b> {html.escape(analysis['ai_note'])}")
                 lines.append(f"  <i>Manba: {safe_source}</i>")
                 lines.append("")
 
@@ -469,18 +549,19 @@ def job_news_and_movers(force=False):
         if not force and msg_hash == LAST_NEWS_HASH:
             return
 
-        lead = news[0] if news else {"title": "Global financial markets", "topic": "Bozor", "source": "Bloomberg"}
-        img_buf = generate_gemini_news_image(lead["title"], lead["topic"])
-        if img_buf:
-            short_caption = (
-                f"<b>{html.escape(lead['title'][:220])}</b>\n"
-                f"<b>Maqsadi:</b> {html.escape(generate_news_purpose(lead['title']))}\n"
-                f"<b>AI izoh:</b> {html.escape(generate_ai_note(lead['title']))}\n"
-                f"<i>Manba: {html.escape(lead['source'])}</i>\n"
-                f"<b>{CHANNEL_FOOTER}</b>"
-            )[:1020]
-            asyncio.run(_send_photo(img_buf, short_caption))
-            time.sleep(1)
+        if analyzed_news:
+            lead, lead_analysis = analyzed_news[0]
+            img_buf = generate_gemini_news_image(lead["title"], lead["topic"])
+            if img_buf:
+                short_caption = (
+                    f"<b>{html.escape(lead['title'][:180])}</b>\n"
+                    f"<b>Mazmuni:</b> {html.escape(lead_analysis['summary'][:320])}\n"
+                    f"<b>AI izoh:</b> {html.escape(lead_analysis['ai_note'][:220])}\n"
+                    f"<i>Manba: {html.escape(lead['source'])}</i>\n"
+                    f"<b>{CHANNEL_FOOTER}</b>"
+                )[:1020]
+                asyncio.run(_send_photo(img_buf, short_caption))
+                time.sleep(1)
 
         asyncio.run(_send_text(message))
         LAST_NEWS_HASH = msg_hash
