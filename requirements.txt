@@ -1,7 +1,9 @@
-python-telegram-bot[job-queue]>=21.0
-requests>=2.31.0
-pytz>=2024.1
-matplotlib>=3.8.0
-numpy>=1.26.0
-pandas>=2.2.0
-yfinance>=0.2.40
+python-telegram-bot>=20.0
+Flask
+requests
+numpy
+pandas
+yfinance
+matplotlib
+pytz
+APScheduler
