@@ -7,6 +7,7 @@ import requests
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 CHANNEL_ID = os.environ["CHANNEL_ID"]
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+FINNHUB_API_KEY = os.environ.get("FINNHUB_API_KEY", "").strip()
 CHANNEL_HANDLE = os.environ.get("CHANNEL_HANDLE", "@bbloomberg_uz").strip()
 STATE_FILE = "sent_hashes.json"
 
@@ -38,6 +39,39 @@ def save_seen(seen: set[str]) -> None:
 def make_fingerprint(category: str, key: str) -> str:
     raw = f"{category}:{key}".encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def fetch_finnhub_news() -> list[dict]:
+    if not FINNHUB_API_KEY:
+        print("DIQQAT: FINNHUB_API_KEY topilmadi. Yangiliklar yuklanmaydi.")
+        return []
+    url = f"https://finnhub.io/api/v1/news?category=general&token={FINNHUB_API_KEY}"
+    try:
+        resp = requests.get(url, timeout=20)
+        resp.raise_for_status()
+        articles = resp.json()
+        parsed_alerts = []
+        for art in articles:
+            if not isinstance(art, dict):
+                continue
+            news_id = str(art.get("id", art.get("headline")))
+            if not news_id:
+                continue
+            parsed_alerts.append(
+                {
+                    "category": "market",
+                    "key": news_id,
+                    "important": True,
+                    "en_title": art.get("headline", ""),
+                    "source": art.get("source", "Finnhub"),
+                    "summary": art.get("summary", ""),
+                    "url": art.get("url", ""),
+                }
+            )
+        return parsed_alerts
+    except Exception as e:
+        print(f"Finnhub'dan yangilik olishda xatolik: {e}")
+        return []
 
 
 def generate_uz_fields_with_gemini(en_title: str, category_label: str, source: str) -> dict:
@@ -89,10 +123,11 @@ def format_post(item: dict) -> str:
     category_label = CATEGORY_LABELS.get(category_raw, item.get("category", "Xabar"))
 
     en_title = (item.get("en_title") or item.get("title") or item.get("text") or "").strip()
-    source = (item.get("source") or "Yahoo Finance").strip()
+    source = (item.get("source") or "Finnhub").strip()
     channel = (item.get("channel") or CHANNEL_HANDLE).strip()
     if channel and not channel.startswith("@"):
         channel = f"@{channel}"
+    url_link = item.get("url", "").strip()
 
     ai_fields = generate_uz_fields_with_gemini(en_title, category_label, source)
 
@@ -117,9 +152,11 @@ def format_post(item: dict) -> str:
         f"Izoh: {html.escape(comment)}",
         "",
         f"Manba: {html.escape(source)}",
-        "",
-        f"Kanal: {html.escape(channel)}",
     ]
+    if url_link:
+        lines.append(f"Havola: {html.escape(url_link)}")
+        lines.append("")
+    lines.append(f"Kanal: {html.escape(channel)}")
     return "\n".join(lines)
 
 
@@ -164,18 +201,10 @@ def publish_important_alerts(alerts: list[dict]) -> int:
 
 
 if __name__ == "__main__":
-    sample_alerts = [
-        {
-            "category": "market",
-            "key": "2027-healthcare-crash-test",
-            "important": True,
-            "en_title": "If a Stock Market Crash Hits in 2027, These Healthcare Stocks Have History on Their Side",
-            "uz_title": "Agar 2027-yilda fond bozori qulasa, bu tibbiyot aksiyalari tarixiy sinovdan o'tgan",
-            "summary": "Sog'liqni saqlash sektori biznes sikli davomida turg'unlikni saqlab qolishga moyil bo'lib, bozor qulaganda uni xavfsiz boshpana variantiga aylantiradi.",
-            "comment": "Inqiroz davrida barqaror daromad olish uchun tibbiyot va farmatsevtika yo'nalishidagi ishonchli kompaniyalar aksiyalarini portfelga kiritish tavsiya etiladi.",
-            "source": "Yahoo Finance",
-            "channel": "@bbloomberg_uz",
-        }
-    ]
-    count = publish_important_alerts(sample_alerts)
-    print(f"Yuborildi: {count} ta yangi xabar.")
+    print("Finnhub'dan yangiliklar olinmoqda...")
+    live_alerts = fetch_finnhub_news()
+    if live_alerts:
+        count = publish_important_alerts(live_alerts)
+        print(f"Yuborildi: {count} ta yangi xabar.")
+    else:
+        print("Yangi xabarlar topilmadi yoki xatolik yuz berdi.")
