@@ -39,6 +39,12 @@ PORT = int(os.getenv("PORT", "10000"))
 CHANNEL_FOOTER = "Kanal: @bbloomberg_uz"
 DB_PATH = os.getenv("SEEN_DB_PATH", "/tmp/seen_news.db")
 
+# Limit va tezlik sozlamalari (API limitni tejash uchun)
+POLL_INTERVAL_SECONDS = int(os.getenv("POLL_INTERVAL_SECONDS", "300"))
+MAX_GEMINI_POSTS_PER_HOUR = int(os.getenv("MAX_GEMINI_POSTS_PER_HOUR", "4"))
+MAX_GEMINI_POSTS_PER_DAY = int(os.getenv("MAX_GEMINI_POSTS_PER_DAY", "25"))
+MIN_ITEM_CHARS = 45
+
 # Toshkent vaqti (UTC+5)
 TASHKENT_TZ = datetime.timezone(datetime.timedelta(hours=5))
 
@@ -54,10 +60,27 @@ WORKER_LOCK = threading.Lock()
 genai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
 SKIP_PHRASES = [
+    # Shaxsiy hayot / maishiy / klikbeyt
     "my daughter", "my son", "forever home", "moneyist", "earns $",
     "lives rent-free", "401(k)", "retirement", "retired", "dear ",
-    "vacation", "recipe", "diet", "exercise", "airfare",
+    "vacation", "recipe", "diet", "exercise", "airfare", "horoscope",
+    "wedding", "divorce", "celebrity", "movie", "netflix", "gift guide",
+    "best credit cards", "best mattresses", "coupon", "promo code",
+    "sponsored", "paid partnership", "advertorial", "press release",
+    "subscribe", "newsletter", "podcast", "watch:", "video:",
+    # Shovqinli kripto / mem-koinlar
+    "memecoin", "meme coin", "shiba", "dogecoin", "pepe", "airdrop",
+    "nft", "rug pull", "giveaway",
 ]
+
+BLOCKED_REGEX = re.compile(
+    r"\b("
+    r"top \d+|best \d+|\d+ reasons why|\d+ things to know|what to know|"
+    r"could surge|could plunge|here'?s why|should you buy|is it too late|"
+    r"live updates|market wrap|morning brief|evening brief"
+    r")\b",
+    re.IGNORECASE,
+)
 
 BLOCKED_TITLE_PREFIXES = [
     "jobless claims fall to lowest level since mid-may",
@@ -68,6 +91,21 @@ BLOCKED_TITLE_PREFIXES = [
     "lido operator launchnodes to exit ethereum validators",
     "don t worry too much about a broad stock market",
     "don’t worry too much about a broad stock-market",
+]
+
+# Kamida bitta jiddiy moliyaviy/bozor/geosiyosiy signal bo'lishi shart
+FINANCE_REQUIRED_KEYWORDS = [
+    "fed", "fomc", "powell", "interest rate", "rate cut", "rate hike",
+    "inflation", "cpi", "ppi", "gdp", "treasury", "yield", "bond",
+    "sec", "cftc", "antitrust", "regulation", "tariff", "sanction",
+    "earnings", "revenue", "guidance", "ipo", "merger", "acquisition", "m&a",
+    "buyback", "dividend", "layoffs", "bankruptcy",
+    "s&p 500", "nasdaq", "dow", "wall street", "etf", "inflow", "outflow",
+    "oil", "brent", "wti", "opec", "gold", "silver", "copper", "natural gas",
+    "bitcoin", "btc", "ethereum", "eth", "crypto", "stablecoin",
+    "nvidia", "nvda", "apple", "aapl", "microsoft", "msft", "tesla", "tsla",
+    "amazon", "amzn", "meta", "google", "googl", "amd", "tsmc", "intel",
+    "central bank", "ecb", "boj", "pboc", "imf", "world bank",
 ]
 
 
@@ -83,6 +121,44 @@ def _init_db():
         try:
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS seen_news (news_key TEXT PRIMARY KEY, created_at TEXT)"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS gemini_usage (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT)"
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def _can_call_gemini() -> bool:
+    now = datetime.datetime.now(datetime.timezone.utc)
+    one_hour_ago = (now - datetime.timedelta(hours=1)).isoformat()
+    one_day_ago = (now - datetime.timedelta(days=1)).isoformat()
+    with DB_LOCK:
+        conn = sqlite3.connect(DB_PATH)
+        try:
+            cur_h = conn.execute(
+                "SELECT COUNT(*) FROM gemini_usage WHERE created_at >= ?", (one_hour_ago,)
+            )
+            hour_count = cur_h.fetchone()[0]
+            cur_d = conn.execute(
+                "SELECT COUNT(*) FROM gemini_usage WHERE created_at >= ?", (one_day_ago,)
+            )
+            day_count = cur_d.fetchone()[0]
+            return hour_count < MAX_GEMINI_POSTS_PER_HOUR and day_count < MAX_GEMINI_POSTS_PER_DAY
+        finally:
+            conn.close()
+
+
+def _record_gemini_usage():
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    with DB_LOCK:
+        conn = sqlite3.connect(DB_PATH)
+        try:
+            conn.execute("INSERT INTO gemini_usage (created_at) VALUES (?)", (now,))
+            conn.execute(
+                "DELETE FROM gemini_usage WHERE created_at < ?",
+                ((datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=3)).isoformat(),),
             )
             conn.commit()
         finally:
@@ -114,7 +190,7 @@ def _mark_seen(keys):
                 """
                 DELETE FROM seen_news
                 WHERE news_key NOT IN (
-                    SELECT news_key FROM seen_news ORDER BY rowid DESC LIMIT 1500
+                    SELECT news_key FROM seen_news ORDER BY rowid DESC LIMIT 2000
                 )
                 """
             )
@@ -251,7 +327,6 @@ def webhook():
                 return "ok", 200
 
             is_admin = bool(ADMIN_ID and from_id == ADMIN_ID)
-
             if not is_admin:
                 return "ok", 200
 
@@ -263,7 +338,7 @@ def webhook():
                     _run_async(
                         _send_private_text_async(
                             chat_id,
-                            "Salom! Bot avtomatik rejimda faqat <b>00:00 — 09:00</b> oralig‘ida yangilik yuboradi.",
+                            "Salom! Bot avtomatik rejimda faqat <b>00:00 — 09:00</b> oralig‘ida kuchli filtrlangan yangilik yuboradi.",
                             reply_markup=_build_admin_keyboard(),
                         )
                     )
@@ -337,9 +412,21 @@ def _news_keys(title: str, link: str = ""):
     return keys
 
 
-def _is_blocked_title(title: str) -> bool:
-    norm = " ".join(re.findall(r"[a-z0-9]+", (title or "").lower()))
-    return any(norm.startswith(p) for p in BLOCKED_TITLE_PREFIXES)
+def _is_quality_news(title: str, desc: str) -> bool:
+    norm_title = " ".join(re.findall(r"[a-z0-9]+", (title or "").lower()))
+    if len(norm_title) < MIN_ITEM_CHARS:
+        return False
+    if any(norm_title.startswith(p) for p in BLOCKED_TITLE_PREFIXES):
+        return False
+
+    combined = f"{title} {desc}".lower()
+    if any(p in combined for p in SKIP_PHRASES):
+        return False
+    if BLOCKED_REGEX.search(title):
+        return False
+
+    # Kamida bitta jiddiy moliyaviy/bozor/geosiyosiy kalit so'z bo'lishi kerak
+    return any(kw in combined for kw in FINANCE_REQUIRED_KEYWORDS)
 
 
 def _fetch_xml(url, timeout=15):
@@ -371,15 +458,15 @@ def extract_source_name(url):
 
 def classify_topic(text):
     t = text.lower()
-    if any(w in t for w in ["nvidia", "nvda", "ai ", "chip", "apple", "microsoft", "tesla"]):
+    if any(w in t for w in ["nvidia", "nvda", "ai ", "chip", "apple", "microsoft", "tesla", "earnings"]):
         return "Aksiya / Texnologiya"
     if any(w in t for w in ["etf", "blackrock", "vanguard", "inflow", "outflow"]):
         return "ETF"
-    if any(w in t for w in ["bitcoin", "btc", "crypto", "ethereum", "eth", "mica", "solana"]):
+    if any(w in t for w in ["bitcoin", "btc", "crypto", "ethereum", "eth", "solana"]):
         return "Kripto"
-    if any(w in t for w in ["war", "sanction", "oil", "iran", "china", "russia", "geopolit"]):
+    if any(w in t for w in ["war", "sanction", "tariff", "oil", "iran", "china", "russia", "geopolit"]):
         return "Geosiyosat"
-    if any(w in t for w in ["fed", "rate", "inflation", "powell", "cpi", "gdp"]):
+    if any(w in t for w in ["fed", "rate", "inflation", "powell", "cpi", "gdp", "treasury"]):
         return "Makroiqtisodiyot"
     return "Bozor"
 
@@ -390,13 +477,14 @@ def explain_news_with_gemini(title, desc, topic):
         "summary": desc[:260] if desc else "Tafsilotlar manbada keltirilgan.",
         "ai_note": "Bozor ishtirokchilari ushbu xabarning narxlar, foyda kutilmalari va risklarga ta'sirini baholamoqda.",
     }
-    if not genai_client:
-        return fallback
+    if not genai_client or not _can_call_gemini():
+        logger.info("Gemini chaqirilmadi (client yo'q yoki soatlik/kunlik limit to'lgan).")
+        return None
 
     prompt = (
         "Sen moliyaviy muharrirsan. Quyidagi inglizcha xabarni o'zbek tilida (lotin alifbosida) "
         "to'liq va tabiiy tarjima qil hamda investorlar uchun qisqa, amaliy izoh yoz. "
-        "Inglizcha so'zlarni qoldirma (faqat rasmiy ticker yoki brend nomlari mumkin).\n"
+        "Agar xabar ahamiyatsiz yoki reklama bo'lsa, SKIP deb yoz.\n"
         f"Kategoriya: {topic}\n"
         f"Sarlavha: {title}\n"
         f"Matn: {desc}\n\n"
@@ -406,11 +494,15 @@ def explain_news_with_gemini(title, desc, topic):
         "IZOH: ..."
     )
     try:
+        _record_gemini_usage()
         resp = genai_client.models.generate_content(
             model=GEMINI_TEXT_MODEL,
             contents=prompt,
         )
         raw = (resp.text or "").strip()
+        if raw.upper().startswith("SKIP"):
+            return None
+
         out = {"title_uz": "", "summary": "", "ai_note": ""}
         for line in raw.splitlines():
             clean_line = line.strip().lstrip("-*• ").strip()
@@ -427,13 +519,17 @@ def explain_news_with_gemini(title, desc, topic):
             return out
     except Exception as exc:
         logger.error("Gemini matn xatosi (%s): %s", GEMINI_TEXT_MODEL, exc)
-    return fallback
+    return None
 
 
 def fetch_and_post_single_news():
     if not WORKER_LOCK.acquire(blocking=False):
         return
     try:
+        if not _can_call_gemini():
+            logger.info("Gemini soatlik/kunlik limiti yetdi, navbatdagi oynada davom etadi.")
+            return
+
         rss_urls = [
             "https://feeds.finance.yahoo.com/rss/2.0/headline?s=^GSPC,^IXIC,BTC-USD&region=US&lang=en-US",
             "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrll0133&id=10000664",
@@ -454,13 +550,12 @@ def fetch_and_post_single_news():
                     if t_el is None or not t_el.text:
                         continue
                     title = t_el.text.strip()
-                    if _is_blocked_title(title):
-                        continue
                     link = (l_el.text or "").strip() if l_el is not None else ""
                     desc = _clean_html(d_el.text) if d_el is not None else ""
-                    low = (title + " " + desc).lower()
-                    if any(p in low for p in SKIP_PHRASES):
+
+                    if not _is_quality_news(title, desc):
                         continue
+
                     keys = _news_keys(title, link)
                     if any(_is_seen(k) for k in keys):
                         continue
@@ -484,6 +579,8 @@ def fetch_and_post_single_news():
         item = found_item
         _mark_seen(item["keys"])
         analysis = explain_news_with_gemini(item["title"], item["desc"], item["topic"])
+        if not analysis:
+            return
 
         lines = [
             f"<b>EN: {html.escape(item['title'])}</b>\n",
@@ -509,12 +606,12 @@ def continuous_news_worker():
                     logger.info("Faol vaqt emas (faqat 00:00-09:00 oralig'ida ishlaydi). Kutilmoqda...")
         except Exception as exc:
             logger.error("Worker xatosi: %s", exc)
-        time.sleep(30)
+        time.sleep(POLL_INTERVAL_SECONDS)
 
 
 _init_db()
 
 if __name__ == "__main__":
-    logger.info("Bot v7 ishga tushmoqda, PORT=%s, ADMIN_ID=%s", PORT, ADMIN_ID)
+    logger.info("Bot v8 ishga tushmoqda, PORT=%s, ADMIN_ID=%s", PORT, ADMIN_ID)
     threading.Thread(target=continuous_news_worker, daemon=True).start()
     app.run(host="0.0.0.0", port=PORT)
