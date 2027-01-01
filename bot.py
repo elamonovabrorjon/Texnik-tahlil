@@ -15,6 +15,7 @@ from telegram import (
     Bot,
     KeyboardButton,
     ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
 )
@@ -60,7 +61,6 @@ WORKER_LOCK = threading.Lock()
 genai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 
 SKIP_PHRASES = [
-    # Shaxsiy hayot / maishiy / klikbeyt
     "my daughter", "my son", "forever home", "moneyist", "earns $",
     "lives rent-free", "401(k)", "retirement", "retired", "dear ",
     "vacation", "recipe", "diet", "exercise", "airfare", "horoscope",
@@ -68,7 +68,6 @@ SKIP_PHRASES = [
     "best credit cards", "best mattresses", "coupon", "promo code",
     "sponsored", "paid partnership", "advertorial", "press release",
     "subscribe", "newsletter", "podcast", "watch:", "video:",
-    # Shovqinli kripto / mem-koinlar
     "memecoin", "meme coin", "shiba", "dogecoin", "pepe", "airdrop",
     "nft", "rug pull", "giveaway",
 ]
@@ -93,7 +92,6 @@ BLOCKED_TITLE_PREFIXES = [
     "don’t worry too much about a broad stock-market",
 ]
 
-# Kamida bitta jiddiy moliyaviy/bozor/geosiyosiy signal bo'lishi shart
 FINANCE_REQUIRED_KEYWORDS = [
     "fed", "fomc", "powell", "interest rate", "rate cut", "rate hike",
     "inflation", "cpi", "ppi", "gdp", "treasury", "yield", "bond",
@@ -338,6 +336,13 @@ def webhook():
                     _run_async(
                         _send_private_text_async(
                             chat_id,
+                            "Menyu yangilanmoqda...",
+                            reply_markup=ReplyKeyboardRemove(),
+                        )
+                    )
+                    _run_async(
+                        _send_private_text_async(
+                            chat_id,
                             "Salom! Bot avtomatik rejimda faqat <b>00:00 — 09:00</b> oralig‘ida kuchli filtrlangan yangilik yuboradi.",
                             reply_markup=_build_admin_keyboard(),
                         )
@@ -425,7 +430,6 @@ def _is_quality_news(title: str, desc: str) -> bool:
     if BLOCKED_REGEX.search(title):
         return False
 
-    # Kamida bitta jiddiy moliyaviy/bozor/geosiyosiy kalit so'z bo'lishi kerak
     return any(kw in combined for kw in FINANCE_REQUIRED_KEYWORDS)
 
 
@@ -612,6 +616,6 @@ def continuous_news_worker():
 _init_db()
 
 if __name__ == "__main__":
-    logger.info("Bot v8 ishga tushmoqda, PORT=%s, ADMIN_ID=%s", PORT, ADMIN_ID)
+    logger.info("Bot v9 ishga tushmoqda, PORT=%s, ADMIN_ID=%s", PORT, ADMIN_ID)
     threading.Thread(target=continuous_news_worker, daemon=True).start()
     app.run(host="0.0.0.0", port=PORT)
